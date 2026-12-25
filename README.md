@@ -164,9 +164,13 @@ Optional:
 | `LOG_LEVEL` | `INFO` |
 
 Time values are in seconds. `ANIME_DB_UPDATE_INTERVAL` controls the database age
-check at startup; there is no scheduled refresh task. `CACHE_TTL` controls TMDB
-and TVmaze caches. Nyaa has a separate 60-second cache, and TheXEM caches supported
-responses for seven days.
+check at startup; there is no scheduled refresh task. `CACHE_TTL` controls the
+Sonarr, Radarr, TMDB, and TVmaze caches. If Sonarr or Radarr is unreachable when an
+entry expires, the proxy keeps using the old data. If an episode is missing from the
+cached Sonarr list, the proxy refetches the list without waiting for it to expire.
+After a refetch that does not find the episode, it waits 60 seconds before doing this
+again for the same series. Nyaa has a separate 60-second cache, and TheXEM caches
+supported responses for seven days.
 
 Set `DATA_DIR=./data` for local development. Persist `/app/data` in Docker.
 `HOST` and `PORT` apply when you run `python -m app.main`. The Docker image and
