@@ -27,6 +27,14 @@ from app.services.newznab_renderer import NewznabRenderer
 from app.services.release_matcher import release_matcher
 
 
+@pytest.fixture(autouse=True)
+def clear_newznab_cache():
+    """Keep cached searches of the shared client from leaking between tests."""
+    newznab_module.newznab_client.clear_cache()
+    yield
+    newznab_module.newznab_client.clear_cache()
+
+
 def make_provider(**updates) -> NewznabProviderSettings:
     """Create a provider config for Newznab tests."""
     data = {
@@ -145,7 +153,7 @@ async def test_newznab_tv_search_uses_concurrent_provider_fast_paths(monkeypatch
     calls = []
 
     async def fake_search(
-        provider, params, fallback_categories=None, *, fetch_all=False
+        provider, params, fallback_categories=None, *, fetch_all=False, stop=None
     ):
         nonlocal active, max_active
         calls.append((provider.id, params["t"]))
@@ -185,7 +193,7 @@ async def test_newznab_tv_search_bounds_fallback_concurrency(monkeypatch):
     fallback_calls = 0
 
     async def fake_search(
-        provider, params, fallback_categories=None, *, fetch_all=False
+        provider, params, fallback_categories=None, *, fetch_all=False, stop=None
     ):
         nonlocal active, max_active, fallback_calls
         if params["t"] == "tvsearch":

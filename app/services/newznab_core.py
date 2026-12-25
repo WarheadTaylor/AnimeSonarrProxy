@@ -176,11 +176,14 @@ class NewznabCoreService:
         """Search one provider, using title fallbacks only when TVDB search misses."""
         params = self._tv_params(provider, context, limit, categories)
         fallback_categories = self._categories(provider, categories)
+        # Set by an account or quota error; ends this provider's requests only.
+        stop = asyncio.Event()
         primary_results = await newznab_client.search(
             provider,
             params[0],
             fallback_categories=fallback_categories,
             fetch_all=True,
+            stop=stop,
         )
         primary_matches = self._match_tv_results(primary_results, context)
         if primary_matches:
@@ -195,6 +198,7 @@ class NewznabCoreService:
                     fallback_params,
                     fallback_categories=fallback_categories,
                     fetch_all=True,
+                    stop=stop,
                 )
 
         fallback_results = await asyncio.gather(
