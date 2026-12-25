@@ -6,7 +6,7 @@ losing a correct release is worse than letting a wrong one through.
 
 import re
 import unicodedata
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from app.services.metadata import TvSearchContext
 from app.services.release_parser import ParsedRelease
@@ -43,7 +43,7 @@ def title_rejection(parsed: ParsedRelease, titles: List[str]) -> Optional[str]:
         wanted = _words(title)
         if wanted and any(_names_match(wanted, name) for name in release_names):
             return None
-    return "title: requested title is not a whole name in the release"
+    return "requested title is not a whole name in the release"
 
 
 def episode_rejection(parsed: ParsedRelease, context: TvSearchContext) -> Optional[str]:
@@ -66,7 +66,7 @@ def episode_rejection(parsed: ParsedRelease, context: TvSearchContext) -> Option
     }
     if not seasons or seasons & {1, context.season}:
         return None
-    return f"episode: release names season {min(seasons)}"
+    return f"release names season {min(seasons)}"
 
 
 def special_rejection(parsed: ParsedRelease, context: TvSearchContext) -> Optional[str]:
@@ -80,20 +80,22 @@ def special_rejection(parsed: ParsedRelease, context: TvSearchContext) -> Option
     if episode_title and episode_title in "".join(_words(parsed.original_title)):
         return None
     if not _SPECIAL_KEYWORD.search(parsed.original_title.replace("_", " ")):
-        return "special: keyword is only part of another word"
+        return "keyword is only part of another word"
     numbers = {int(n) for n in _SPECIAL_NUMBER.findall(parsed.original_title)}
     if numbers and context.season == 0 and context.episode not in numbers:
-        return f"special: release names S00E{min(numbers):02d}"
+        return f"release names S00E{min(numbers):02d}"
     return None
 
 
-def tv_rejection(parsed: ParsedRelease, context: TvSearchContext) -> Optional[str]:
-    """Return the first strict rule that rejects a TV release, or None."""
-    return (
-        title_rejection(parsed, context.search_titles)
-        or episode_rejection(parsed, context)
-        or special_rejection(parsed, context)
-    )
+def tv_rejections(
+    parsed: ParsedRelease, context: TvSearchContext
+) -> Dict[str, Optional[str]]:
+    """Return why each strict rule rejects a TV release, or None where it passes."""
+    return {
+        "title": title_rejection(parsed, context.search_titles),
+        "episode": episode_rejection(parsed, context),
+        "special": special_rejection(parsed, context),
+    }
 
 
 def _release_names(parsed: ParsedRelease) -> List[str]:

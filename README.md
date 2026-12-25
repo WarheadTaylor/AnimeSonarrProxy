@@ -184,7 +184,9 @@ Optional:
 | `CACHE_TTL` | `3600` |
 | `MAX_RESULTS_PER_QUERY` | `100` |
 | `TORZNAB_DEFAULT_LANGUAGE` | `English` |
-| `STRICT_MATCHING` | `off`; see [strict matching](#strict-matching) |
+| `STRICT_TITLE_MATCHING` | `on`; see [strict matching](#strict-matching) |
+| `STRICT_EPISODE_MATCHING` | `on`; see [strict matching](#strict-matching) |
+| `STRICT_SPECIAL_MATCHING` | `on`; see [strict matching](#strict-matching) |
 | `LOG_LEVEL` | `INFO` |
 
 Time values are in seconds. `ANIME_DB_UPDATE_INTERVAL` controls the age check for the
@@ -212,31 +214,29 @@ accept a JSON array or comma-separated IDs.
 
 ### Strict matching
 
-`STRICT_MATCHING` adds experimental checks to releases that already match. They can
-only remove results.
+Three checks run on releases that already match. They can only remove results. Each
+one has its own setting and is `on` by default.
+
+| Setting | Check |
+| --- | --- |
+| `STRICT_TITLE_MATCHING` | The requested title must be a whole name in the release. `Air` no longer matches `Fairy Tail`. Text after the title is allowed, so `Dragon Ball` still matches `Dragon Ball Super`. Movies use this check only. |
+| `STRICT_EPISODE_MATCHING` | An absolute number up to 30 does not match a release that names a different season. Releases that name season 1 always pass. |
+| `STRICT_SPECIAL_MATCHING` | `OVA`, `OAD`, and `Special` must be whole words, and an explicit `S00E05` must match the requested number. A matching episode title always passes. |
 
 | Value | Effect |
 | --- | --- |
-| `off` | No extra checks. |
-| `shadow` | Results do not change. Each release the checks would remove is logged. |
-| `on` | The checks remove releases and log each one. |
+| `on` | The check removes releases and logs each one. |
+| `shadow` | Results do not change. Each release the check would remove is logged. |
+| `off` | The check does not run. |
 
-- **Title:** the requested title must be a whole name in the release. `Air` no longer
-  matches `Fairy Tail`. Text after the title is allowed, so `Dragon Ball` still
-  matches `Dragon Ball Super`. Movies use this check only.
-- **Episode:** an absolute number up to 30 does not match a release that names a
-  different season. Releases that name season 1 always pass.
-- **Special:** `OVA`, `OAD`, and `Special` must be whole words, and an explicit
-  `S00E05` must match the requested number. A matching episode title always passes.
-
-Use `shadow` with `LOG_LEVEL=INFO` before you turn the checks on, then read the log:
+With `LOG_LEVEL=INFO`, list what the checks removed or would remove:
 
 ```bash
-docker compose logs animesonarrproxy | grep "Strict matching would reject"
+docker compose logs animesonarrproxy | grep "Strict matching"
 ```
 
 Each line gives the check, the requested episode, and the original release title. If
-a line names a release that you wanted, do not use `on`.
+a line names a release that you wanted, set that check to `shadow` or `off`.
 
 ## Sonarr Torznab setup
 

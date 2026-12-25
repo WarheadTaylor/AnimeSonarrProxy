@@ -1,4 +1,4 @@
-"""Coverage for the optional strict matching rules and their shadow mode."""
+"""Coverage for the strict matching rules and their modes."""
 
 import json
 import logging
@@ -21,6 +21,19 @@ CASES: List[Dict[str, Any]] = json.loads(
         encoding="utf-8"
     )
 )
+
+
+RULE_SETTINGS = {
+    "title": "STRICT_TITLE_MATCHING",
+    "episode": "STRICT_EPISODE_MATCHING",
+    "special": "STRICT_SPECIAL_MATCHING",
+}
+
+
+def set_modes(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    """Set every strict matching rule to one mode."""
+    for name in RULE_SETTINGS.values():
+        monkeypatch.setattr(settings, name, mode)
 
 
 def make_result(title: str) -> SearchResult:
@@ -52,7 +65,7 @@ def match(
     monkeypatch: pytest.MonkeyPatch, mode: str, case: Dict[str, Any]
 ) -> Optional[SearchResult]:
     """Match a fixture case in the given strict matching mode."""
-    monkeypatch.setattr(settings, "STRICT_MATCHING", mode)
+    set_modes(monkeypatch, mode)
     return release_matcher.match_tv(make_result(case["release"]), make_context(case))
 
 
@@ -74,9 +87,9 @@ def test_corpus_case_in_every_mode(
     assert match(monkeypatch, "shadow", case) == current
     logged = [record.getMessage() for record in caplog.records]
     if rule:
-        assert len(logged) == 1
-        assert f"would reject: {rule}:" in logged[0]
-        assert case["release"][:20] in logged[0]
+        # A release can break several rules; each one is logged.
+        assert any(f"would reject: {rule}:" in message for message in logged)
+        assert all(case["release"][:20] in message for message in logged)
     else:
         assert logged == []
 
@@ -137,18 +150,45 @@ def test_strict_title_rule_covers_movies(
     """Movie matches use the title rule only."""
     context = MovieSearchContext(["Akira"], "Akira", 1988)
     result = make_result(release)
-    monkeypatch.setattr(settings, "STRICT_MATCHING", "shadow")
+    set_modes(monkeypatch, "shadow")
     assert release_matcher.match_movie(result, context) is not None
-    monkeypatch.setattr(settings, "STRICT_MATCHING", "on")
+    set_modes(monkeypatch, "on")
     assert (release_matcher.match_movie(result, context) is not None) == kept
 
 
-def test_strict_matching_setting(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The rules are off by default and unknown modes fail at startup."""
-    monkeypatch.delenv("STRICT_MATCHING", raising=False)
-    assert Settings(_env_file=None).STRICT_MATCHING == "off"
-    monkeypatch.setenv("STRICT_MATCHING", "shadow")
-    assert Settings(_env_file=None).STRICT_MATCHING == "shadow"
-    monkeypatch.setenv("STRICT_MATCHING", "maybe")
+@pytest.mark.parametrize("enforced", RULE_SETTINGS)
+def test_rules_are_switched_separately(
+    monkeypatch: pytest.MonkeyPatch, enforced: str
+) -> None:
+    """Enforcing one rule does not enforce the others."""
+    cases = {
+        "title": (["Air"], 1, 5, 5, "[Grp] Fairy Tail - 05 (1080p)"),
+        "episode": (["Show Name"], 1, 5, 5, "[Grp] Show Name S23E05 (1080p)"),
+        "special": (["Casanova"], 0, 5, 5, "[Grp] Casanova - 03 (1080p)"),
+    }
+    for other in ("off", "shadow"):
+        for rule, (titles, season, episode, absolute, release) in cases.items():
+            case = {
+                "titles": titles,
+                "season": season,
+                "episode": episode,
+                "absolute": absolute,
+                "episode_title": None,
+                "release": release,
+            }
+            set_modes(monkeypatch, other)
+            monkeypatch.setattr(settings, RULE_SETTINGS[enforced], "on")
+            result = release_matcher.match_tv(make_result(release), make_context(case))
+            assert (result is None) == (rule == enforced)
+
+
+@pytest.mark.parametrize("name", RULE_SETTINGS.values())
+def test_strict_matching_settings(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """The rules are on by default and unknown modes fail at startup."""
+    monkeypatch.delenv(name, raising=False)
+    assert getattr(Settings(_env_file=None), name) == "on"
+    monkeypatch.setenv(name, "shadow")
+    assert getattr(Settings(_env_file=None), name) == "shadow"
+    monkeypatch.setenv(name, "maybe")
     with pytest.raises(ValidationError):
         Settings(_env_file=None)

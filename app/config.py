@@ -162,8 +162,11 @@ class Settings(BaseSettings):
     TORZNAB_DEFAULT_LANGUAGE: Optional[str] = (
         "English"  # Language metadata to attach to anime releases
     )
-    # off: no strict checks; shadow: log what they would reject; on: reject it
-    STRICT_MATCHING: Literal["off", "shadow", "on"] = "off"
+    # Per strict matching rule. off: skip it; shadow: only log what it would
+    # reject; on: reject and log it
+    STRICT_TITLE_MATCHING: Literal["off", "shadow", "on"] = "on"
+    STRICT_EPISODE_MATCHING: Literal["off", "shadow", "on"] = "on"
+    STRICT_SPECIAL_MATCHING: Literal["off", "shadow", "on"] = "on"
 
     # Logging
     LOG_LEVEL: str = "INFO"
