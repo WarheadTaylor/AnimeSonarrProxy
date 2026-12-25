@@ -145,6 +145,7 @@ Optional:
 | `NEWZNAB_CATEGORIES` | `5070` |
 | `NEWZNAB_PROVIDERS` | unset |
 | `NEWZNAB_MAX_QUERY_VARIANTS` | `12` |
+| `NEWZNAB_MAX_PAGES_PER_QUERY` | `10` |
 | `NEWZNAB_DEFAULT_CATEGORIES` | `5070` |
 | `PUBLIC_BASE_URL` | unset |
 | `SONARR_URL` / `SONARR_API_KEY` | unset |
@@ -240,6 +241,18 @@ title searches, daily air dates, and RSS requests with their search parameters.
 Resolved TVDB season/episode searches retain anime title and episode mapping.
 When local metadata is missing, the upstream provider can still resolve the ID.
 
+To limit upstream requests:
+
+- Complete results of identical searches are reused for 60 seconds. RSS requests
+  without a search term or ID are always fetched again.
+- An account, login, or quota error stops the remaining requests to that provider
+  for the current search. Other providers continue.
+- `NEWZNAB_MAX_PAGES_PER_QUERY` limits the pages fetched for one upstream query.
+  The default covers 1,000 results at 100 per page. When the manager requests
+  fewer results per page, more pages are allowed to cover the same number. The log
+  has a warning when a query reaches the limit. Requests for a deeper `offset`
+  still fetch all the pages they need.
+
 ### Radarr Newznab setup
 
 Add a custom **Newznab** indexer with URL `http://your-server-ip:8000`, API path
@@ -301,6 +314,7 @@ python -m pytest tests/test_newznab_flow.py
 | HTTP 403 | The manager must use the proxy's `API_KEY`. |
 | `/newznab` search returns HTTP 503 | Configure at least one enabled provider with a URL and API key. |
 | Nyaa returns no results | Include a supported `cat` value. Metadata or match filtering can also exclude results. Check service logs. |
+| `/newznab` search is empty or incomplete | Check the log for `search failed` or `search stopped at the limit`. Provider errors are logged with their code and description. |
 | NZB download fails | Check provider credentials and the proxy address in the download link. Set `PUBLIC_BASE_URL` if needed. |
 | Manager metadata lookup fails in Docker | Use an address reachable from the proxy container. `localhost` refers to that container. |
 | `/` returns HTTP 404 | There is no WebUI. Use `/api?t=caps` or `/newznab?t=caps` to check the API. |

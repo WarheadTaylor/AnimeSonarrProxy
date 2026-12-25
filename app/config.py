@@ -86,6 +86,7 @@ class Settings(BaseSettings):
         default_factory=lambda: [5070]
     )
     NEWZNAB_MAX_QUERY_VARIANTS: int = 12
+    NEWZNAB_MAX_PAGES_PER_QUERY: int = Field(default=10, ge=1)
     NEWZNAB_DEFAULT_CATEGORIES: Annotated[List[int], NoDecode] = Field(
         default_factory=lambda: [5070]
     )
