@@ -179,6 +179,12 @@ class NewznabClient:
             target,
             fetch_all,
         )
+        # Taken from the caller's parameters, which never include the API key.
+        log_query = {
+            name: value
+            for name, value in params.items()
+            if value is not None and name not in {"limit", "offset"}
+        }
         # RSS polls must see new releases, so only actual searches are cached.
         cacheable = any(
             value not in (None, "", [])
@@ -208,6 +214,7 @@ class NewznabClient:
                         fetch_all=fetch_all,
                         stop=stop,
                         cache_key=key if cacheable else None,
+                        log_query=log_query,
                     )
                 )
                 self._in_flight[key] = task
@@ -232,6 +239,7 @@ class NewznabClient:
         fetch_all: bool,
         stop: Optional[asyncio.Event],
         cache_key: Optional[Tuple[Any, ...]],
+        log_query: Dict[str, Any],
     ) -> NewznabResults:
         """Fetch upstream pages and cache the results if they are complete."""
         results = await self._fetch_pages(
@@ -242,6 +250,7 @@ class NewznabClient:
             page_size=page_size,
             fetch_all=fetch_all,
             stop=stop,
+            log_query=log_query,
         )
         if results.status is SearchStatus.BLOCKED and stop is not None:
             stop.set()
@@ -259,6 +268,7 @@ class NewznabClient:
         page_size: int,
         fetch_all: bool,
         stop: Optional[asyncio.Event],
+        log_query: Dict[str, Any],
     ) -> NewznabResults:
         """Request pages until the search is satisfied, exhausted, or stopped."""
         request_params = dict(request_params)
@@ -343,11 +353,7 @@ class NewznabClient:
                     max_pages,
                     len(results),
                     total or "unknown",
-                    {
-                        name: value
-                        for name, value in request_params.items()
-                        if name not in {"apikey", "limit", "offset"}
-                    },
+                    log_query,
                 )
                 return NewznabResults(results, status=SearchStatus.PARTIAL)
             request_params["offset"] = str(offset)
