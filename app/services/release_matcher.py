@@ -1,12 +1,17 @@
 """Release matching and manager-specific title normalization."""
 
+import logging
 import re
 from dataclasses import replace
 from typing import Optional
 
+from app.config import settings
 from app.models import SearchResult
 from app.services.metadata import MovieSearchContext, TvSearchContext
 from app.services.release_parser import ParsedRelease, release_parser
+from app.services.strict_matching import title_rejection, tv_rejection
+
+logger = logging.getLogger(__name__)
 
 # Stands in for a requested title while the rest of a release name is parsed.
 TITLE_PLACEHOLDER = "Requestedtitle"
@@ -57,6 +62,14 @@ class ReleaseMatcher:
         elif not self._matches_tv_episode(parsed, context):
             return None
 
+        if settings.STRICT_MATCHING != "off" and self._strictly_rejected(
+            tv_rejection(parsed, context),
+            parsed,
+            f"{context.returned_title} S{context.season:02d}E{context.episode:02d}"
+            f" (absolute {context.absolute_episode})",
+        ):
+            return None
+
         return result.model_copy(
             update={
                 "title": self._tv_title(parsed, context, matched_title),
@@ -98,6 +111,12 @@ class ReleaseMatcher:
         if parsed.episode_numbers:
             return None
         if context.year and parsed.year and parsed.year != context.year:
+            return None
+        if settings.STRICT_MATCHING != "off" and self._strictly_rejected(
+            title_rejection(parsed, context.search_titles),
+            parsed,
+            f"{context.returned_title} ({context.year})",
+        ):
             return None
         return result.model_copy(
             update={
@@ -228,6 +247,22 @@ class ReleaseMatcher:
                 count=1,
             )
         return " ".join(text.split()).lstrip(" -_.:|/,)]").rstrip(" -_|/")
+
+    def _strictly_rejected(
+        self, reason: Optional[str], parsed: ParsedRelease, wanted: str
+    ) -> bool:
+        """Log a strict-rule rejection; only the "on" mode drops the release."""
+        if reason is None:
+            return False
+        enforced = settings.STRICT_MATCHING == "on"
+        logger.info(
+            "Strict matching %s: %s | wanted %s | release %r",
+            "rejected" if enforced else "would reject",
+            reason,
+            wanted,
+            parsed.original_title,
+        )
+        return enforced
 
     def _matched_title(
         self, parsed: ParsedRelease, search_titles: list[str]
