@@ -19,7 +19,12 @@ _EPISODE_MARKER = re.compile(
     r"|\b(?:19|20)\d{2}\b",
     re.IGNORECASE,
 )
-_ALIAS_SEPARATOR = re.compile(r"[\[\]()【】「」|,]|\s/\s")
+# A bare slash separates aliases only next to CJK text; "Fate/Zero" is one title.
+_ALIAS_SEPARATOR = re.compile(
+    r"[\[\]()【】「」|,]|\s/\s|(?<=[\u3040-\u9fff])/|/(?=[\u3040-\u9fff])"
+)
+# "Gekijouban Title" and "grp.movie.title" put a film label before the title.
+_FILM_LABEL = re.compile(r"\b(?:gekijou?ban|eiga|movie)\b[\s._:-]+", re.IGNORECASE)
 _SUBTITLE_SEPARATOR = re.compile(r":\s|\s-|-\s")
 _NAMED_SEASON = re.compile(
     r"\bS(\d{1,2})(?=E|\b)|\b(\d{1,2})(?:st|nd|rd|th)\s+Season\b"
@@ -102,6 +107,7 @@ def _release_names(parsed: ParsedRelease) -> List[str]:
     title = parsed.original_title.replace("_", " ")
     names = [re.sub(r"^\s*\[[^\]]*\]", "", title), title]
     names.extend(_ALIAS_SEPARATOR.split(title))
+    names.extend(title[match.end() :] for match in _FILM_LABEL.finditer(title))
     if parsed.series_title:
         names.append(parsed.series_title)
     return [name for name in names if _words(name)]

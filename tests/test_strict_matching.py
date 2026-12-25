@@ -156,6 +156,45 @@ def test_strict_title_rule_covers_movies(
     assert (release_matcher.match_movie(result, context) is not None) == kept
 
 
+@pytest.mark.parametrize(
+    "title,year,release",
+    [
+        (
+            "Jujutsu Kaisen 0",
+            2021,
+            "[AkihitoSubs] Gekijouban Jujutsu Kaisen 0 Movie [Dual-Audio][BD 1080p]",
+        ),
+        ("Koe no Katachi", 2016, "Eiga Koe no Katachi | Honorifics | Signs | Lyrics"),
+        ("Spirited Away", 2001, "cor.movie.spirited.away"),
+        (
+            "5 Centimeters Per Second",
+            2007,
+            "[DBD-Raws][秒速5厘米/5 Centimeters Per Second/秒速5センチメートル][1080P]",
+        ),
+    ],
+)
+def test_strict_title_rule_keeps_labelled_movies(
+    monkeypatch: pytest.MonkeyPatch, title: str, year: int, release: str
+) -> None:
+    """Real releases with a film label or CJK aliases around the title are kept."""
+    set_modes(monkeypatch, "on")
+    context = MovieSearchContext([title], title, year)
+    assert release_matcher.match_movie(make_result(release), context) is not None
+
+
+def test_slash_in_a_title_does_not_split_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A shared word before a slash must not match a different series."""
+    case = {
+        "titles": ["Fate/Zero"],
+        "season": 1,
+        "episode": 5,
+        "absolute": 5,
+        "episode_title": None,
+        "release": "[Grp] Fate/stay night - 05 (1080p)",
+    }
+    assert match(monkeypatch, "on", case) is None
+
+
 @pytest.mark.parametrize("enforced", RULE_SETTINGS)
 def test_rules_are_switched_separately(
     monkeypatch: pytest.MonkeyPatch, enforced: str
