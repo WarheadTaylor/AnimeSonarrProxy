@@ -13,6 +13,23 @@ from app.services.release_parser import release_parser
 
 logger = logging.getLogger(__name__)
 
+# Nyaa has no movie category and its RSS returns one page of 75 items per query, so
+# the recent movie feed combines two searches: titles that say they are movies, and
+# titles with a release year that carry no season marker.
+RECENT_MOVIE_QUERIES = (
+    "movie|gekijouban|gekijoban|film",
+    "(196*|197*|198*|199*|200*|201*|202*) -S0* -S1*",
+)
+# Above what one query can return, so results are not cut by seeders before sorting.
+RECENT_MOVIE_FETCH_LIMIT = 300
+SERIES_OR_PACK_PATTERN = re.compile(
+    r"\bTV[ .-]?series\b"
+    r"|\b(?:series|season|movies?|specials?)\s*\+"
+    r"|\+\s*(?:series|movies?|specials?)\b"
+    r"|\btrilogy\b|\bmovie collection\b",
+    re.IGNORECASE,
+)
+
 
 class CoreSearchService:
     """Coordinates metadata resolution, Nyaa search, matching, and normalization."""
@@ -107,6 +124,39 @@ class CoreSearchService:
             "imdb_id": context.imdb_id,
             "year": context.year,
         }
+
+    async def recent_movies(
+        self, categories: Optional[list[int]] = None
+    ) -> list[SearchResult]:
+        """Return recent Nyaa movie releases, newest first, for Radarr's RSS sync.
+
+        No movie is requested here, so source release titles are returned unchanged
+        for Radarr to match against its library.
+        """
+        unique: dict[str, SearchResult] = {}
+        for query in RECENT_MOVIE_QUERIES:
+            results = await nyaa_client.search(
+                query, limit=RECENT_MOVIE_FETCH_LIMIT, categories=categories
+            )
+            for result in results:
+                unique.setdefault(result.info_hash or result.guid, result)
+
+        movies = [
+            result.model_copy(update={"categories": [2000, 2060]})
+            for result in unique.values()
+            if self._is_single_movie(result)
+        ]
+        # The GUID keeps the order stable between pages when dates are equal.
+        movies.sort(key=lambda result: (result.pub_date, result.guid), reverse=True)
+        return movies
+
+    def _is_single_movie(self, result: SearchResult) -> bool:
+        """Reject releases that parse as episodes, seasons, or multi-title packs."""
+        title = result.original_title or result.title
+        parsed = release_parser.parse(title)
+        if parsed.is_batch or parsed.season_numbers or parsed.episode_numbers:
+            return False
+        return SERIES_OR_PACK_PATTERN.search(title) is None
 
     async def generic_search(
         self,

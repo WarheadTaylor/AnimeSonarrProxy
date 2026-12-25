@@ -153,8 +153,7 @@ async def handle_movie_search(
 ) -> Response:
     """Handle a Radarr movie search."""
     if tmdb_id is None and imdb_id is None and not query:
-        logger.info("movie test request without identifiers; searching Suzume")
-        query = "Suzume"
+        return await handle_recent_movies(limit, offset, categories)
 
     try:
         results, attrs = await core_search_service.movie_search(
@@ -180,6 +179,23 @@ async def handle_movie_search(
             imdb_id=attrs.get("imdb_id") if attrs else imdb_id,
             year=attrs.get("year") if attrs else year,
         ),
+        media_type="application/xml",
+    )
+
+
+async def handle_recent_movies(
+    limit: int, offset: int, categories: Optional[list[int]] = None
+) -> Response:
+    """Handle Radarr's RSS sync, which its Test button also requests."""
+    logger.info("movie request without identifiers; returning recent movie releases")
+    try:
+        results = await core_search_service.recent_movies(categories=categories)
+    except Exception as e:
+        logger.error("Recent movie search failed: %s", e, exc_info=True)
+        return create_empty_rss()
+
+    return Response(
+        content=torznab_renderer.render(results[offset : offset + limit]),
         media_type="application/xml",
     )
 

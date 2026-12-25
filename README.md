@@ -63,6 +63,7 @@ Torznab endpoints are served from `GET /api`.
 | `t=movie&tmdbid=` | Radarr movie search by TMDB ID. |
 | `t=movie&imdbid=` | Radarr movie search by IMDb ID. |
 | `t=movie&q=&year=` | Radarr/manual movie title fallback. |
+| `t=movie` | Recent movie releases for Radarr RSS sync and its Test button. |
 | `t=search&q=` | Guarded generic/manual search and indexer tests. |
 
 Searches other than `caps` require `apikey`.
@@ -266,6 +267,14 @@ Add a custom Torznab indexer:
 For best movie title/year matching, configure `RADARR_URL` and `RADARR_API_KEY`.
 The `/api` endpoint needs `2060` to select Nyaa anime movies; `2000` alone does
 not select a Nyaa category.
+
+Radarr's RSS sync requests movies without an ID or title. The proxy answers with
+recent Nyaa releases that are labeled as movies or carry a release year, newest
+first, and drops releases that parse as episodes, seasons, or packs. Nyaa has no
+movie category, so some OVAs and specials remain. This feed keeps the original Nyaa
+titles, and Radarr matches them against its library. Radarr usually needs a year in
+the title, so it ignores most releases without one; an ID search can still find them.
+The Test button uses the same request and fails if the feed is empty.
 
 ## Development
 
