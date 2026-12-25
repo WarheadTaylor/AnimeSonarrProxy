@@ -6,7 +6,7 @@ losing a correct release is worse than letting a wrong one through.
 
 import re
 import unicodedata
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 from app.services.metadata import TvSearchContext
 from app.services.release_parser import ParsedRelease
@@ -63,12 +63,7 @@ def episode_rejection(parsed: ParsedRelease, context: TvSearchContext) -> Option
         return None
     if context.season in parsed.season_numbers:
         return None
-    seasons = {
-        int(number)
-        for match in _NAMED_SEASON.findall(parsed.original_title.replace("_", " "))
-        for number in match
-        if number
-    }
+    seasons = _named_seasons(parsed)
     if not seasons or seasons & {1, context.season}:
         return None
     return f"release names season {min(seasons)}"
@@ -92,6 +87,42 @@ def special_rejection(parsed: ParsedRelease, context: TvSearchContext) -> Option
     return None
 
 
+def names_exact_series(
+    parsed: ParsedRelease, titles: List[str], numbers: List[int]
+) -> bool:
+    """Return whether a release is named exactly like the requested series.
+
+    Arc seasons and spin-offs such as "Kimetsu no Yaiba - Yuukaku-hen - 07" restart
+    their numbers, so a longer name can mean a different episode 7. A release that
+    names season 2 or later does not need this check.
+
+    Args:
+        parsed: Parsed release
+        titles: Titles of the requested series
+        numbers: Episode numbers that can follow the series name
+    """
+    if any(season > 1 for season in _named_seasons(parsed)):
+        return True
+    text = re.sub(r"^\s*\[[^\]]*\]", "", parsed.original_title)
+    text = re.sub(r"[._]", " ", text)
+    choices = "|".join(str(number) for number in numbers)
+    marker = re.search(
+        r"\bS\d{1,2}(?=E|\b)|\b1st\s+Season\b|\bSeason\s+1\b"
+        rf"|\s-\s*0*(?:{choices})(?!\d)",
+        text,
+        re.IGNORECASE,
+    )
+    if not marker:
+        return False
+    name = re.sub(r"[\[(](?:19|20)\d{2}[\])]", " ", text[: marker.start()])
+    known = {_key(_words(title)) for title in titles} - {""}
+    if _key(_words(name)) in known:
+        return True
+    aliases = [_key(_words(alias)) for alias in _ALIAS_SEPARATOR.split(name)]
+    aliases = [alias for alias in aliases if alias]
+    return bool(aliases) and all(alias in known for alias in aliases)
+
+
 def tv_rejections(
     parsed: ParsedRelease, context: TvSearchContext
 ) -> Dict[str, Optional[str]]:
@@ -100,6 +131,16 @@ def tv_rejections(
         "title": title_rejection(parsed, context.search_titles),
         "episode": episode_rejection(parsed, context),
         "special": special_rejection(parsed, context),
+    }
+
+
+def _named_seasons(parsed: ParsedRelease) -> Set[int]:
+    """Return seasons a release names. aniparse also counts "Cour 2" as season 2."""
+    return {
+        int(number)
+        for match in _NAMED_SEASON.findall(parsed.original_title.replace("_", " "))
+        for number in match
+        if number
     }
 
 

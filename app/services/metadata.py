@@ -32,6 +32,8 @@ class TvSearchContext:
     year: Optional[int] = None
     # Search titles that no manager or external provider supplied.
     local_titles: list[str] = field(default_factory=list)
+    # Titles for the whole series, only safe to search with a season number.
+    series_titles: list[str] = field(default_factory=list)
 
     @property
     def confirmed_titles(self) -> list[str]:
@@ -119,13 +121,13 @@ class MetadataResolver:
                 counts_whole_series = True
 
         if not is_live_action and absolute_episode is None and season != 0:
-            logger.warning(
-                "TVDB %s S%02dE%02d has no confident absolute episode",
+            logger.info(
+                "TVDB %s S%02dE%02d has no confident absolute episode; "
+                "searching by season only",
                 tvdb_id,
                 season,
                 episode,
             )
-            return None
 
         confirmed_titles = titles
         returned_title = titles[0] if titles else ""
@@ -166,6 +168,7 @@ class MetadataResolver:
                 None if confirmed_titles else local_match,
             ),
             local_titles=[t for t in titles if t not in confirmed_titles],
+            series_titles=local_match.series_titles if local_match else [],
         )
 
     def _local_tv_titles(
@@ -187,8 +190,11 @@ class MetadataResolver:
             return match.entry_titles + match.series_titles
         if match.entry_episode is not None and match.entry_episode == absolute_episode:
             return match.entry_titles + match.season_aliases
-        if season == 0 or absolute_episode is None:
+        if season == 0:
             return []
+        if absolute_episode is None:
+            # Only season numbers can match, so the series title is safe.
+            return match.entry_titles + match.series_titles
         if absolute_episode > episode or (season == 1 and absolute_episode == episode):
             return match.series_titles
         return []

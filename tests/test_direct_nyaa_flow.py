@@ -746,7 +746,12 @@ def test_nyaa_combined_query_quotes_multi_word_special_title_keyword():
         keywords=["OVA", "OAD", "Special", "The Path to Victory"],
     )
 
-    assert query == '"Uma Musume" (OVA|OAD|Special|"The Path to Victory") 1'
+    # Nyaa finds nothing when only part of a group is quoted, and ignores a lone
+    # quoted term next to a quoted group.
+    assert query == (
+        '("Uma Musume"|"Uma Musume") '
+        '("OVA"|"OAD"|"Special"|"The Path to Victory") 1'
+    )
 
 
 def test_nyaa_rss_live_action_category_maps_to_torznab_live_action():

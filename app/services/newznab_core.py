@@ -35,9 +35,14 @@ class NewznabCoreService:
     ) -> list[SearchResult]:
         """Search Newznab providers for a Sonarr TV request."""
         context = await metadata_resolver.resolve_tv(tvdb_id, season, episode)
-        if context is None or not context.confirmed_titles:
-            # Local titles can miss the title an upstream release uses. Trust the
-            # provider's ID match instead of filtering its results by them.
+        if (
+            context is None
+            or not context.confirmed_titles
+            or (context.absolute_episode is None and not context.is_special)
+        ):
+            # Local titles can miss the title an upstream release uses, and a
+            # release can use an absolute number that is unknown here. Trust the
+            # provider's ID match instead of filtering its results.
             results = await self.structured_search(
                 {"t": "tvsearch", "tvdbid": tvdb_id, "season": season, "ep": episode},
                 limit,

@@ -14,6 +14,7 @@ from app.services.metadata import (
 from app.services.nyaa import TORZNAB_CATEGORY_LIVE_ACTION_ENGLISH, nyaa_client
 from app.services.release_matcher import release_matcher
 from app.services.release_parser import release_parser
+from app.services.strict_matching import names_exact_series
 
 logger = logging.getLogger(__name__)
 
@@ -65,14 +66,24 @@ class CoreSearchService:
                 categories=categories,
             )
         else:
-            results = await self._search_titles(
-                context,
-                episodes=(
-                    [context.absolute_episode] if context.absolute_episode else None
-                ),
-                limit=limit,
-                categories=categories,
-            )
+            results = []
+            if not context.is_live_action:
+                results.extend(
+                    await self._search_episode(context, limit, categories)
+                )
+            if context.is_live_action or context.absolute_episode:
+                results.extend(
+                    await self._search_titles(
+                        context,
+                        episodes=(
+                            [context.absolute_episode]
+                            if context.absolute_episode
+                            else None
+                        ),
+                        limit=limit,
+                        categories=categories,
+                    )
+                )
 
         matched = [
             normalized
@@ -161,6 +172,37 @@ class CoreSearchService:
         if parsed.is_batch or parsed.season_numbers or parsed.episode_numbers:
             return False
         return SERIES_OR_PACK_PATTERN.search(title) is None
+
+    async def _search_episode(
+        self,
+        context: TvSearchContext,
+        limit: int,
+        categories: Optional[list[int]] = None,
+    ) -> list[SearchResult]:
+        """Search the numbering styles release groups use for one episode."""
+        absolute_episode = context.absolute_episode
+        if absolute_episode and context.season > 1:
+            # TheXEM's number can restart each season. It would then find an
+            # episode of season 1.
+            if absolute_episode <= context.episode:
+                absolute_episode = None
+        titles = list(dict.fromkeys(context.search_titles + context.series_titles))
+        query = nyaa_client.build_episode_query(
+            titles, context.season, context.episode, absolute_episode
+        )
+        if not query:
+            return []
+        results = await nyaa_client.search(query, limit=limit, categories=categories)
+        numbers = [context.episode] + ([absolute_episode] if absolute_episode else [])
+        return [
+            result
+            for result in results
+            if names_exact_series(
+                release_parser.parse(result.original_title or result.title),
+                titles,
+                numbers,
+            )
+        ]
 
     async def _search_titles(
         self,

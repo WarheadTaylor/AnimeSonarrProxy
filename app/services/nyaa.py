@@ -180,18 +180,14 @@ class NyaaClient:
             -> ("Initial D Fifth Stage"|"Initial D") (1|27)
 
             titles=["Kaguya-sama"], keywords=["OVA", "Special"]
-            -> "Kaguya-sama" (OVA|Special)
+            -> Kaguya-sama (OVA|Special)
         """
-        if not titles:
+        title_terms = [t for t in titles if t.strip()]
+        if not title_terms:
             return ""
 
-        quoted_titles = [self._quote_search_term(t) for t in titles if t.strip()]
-
         # Build title part
-        if len(quoted_titles) == 1:
-            title_part = quoted_titles[0]
-        else:
-            title_part = f"({'|'.join(quoted_titles)})"
+        title_part = self._search_group(title_terms)
 
         # Build episode part if provided
         episode_part = ""
@@ -205,15 +201,13 @@ class NyaaClient:
         # Build keyword part if provided
         keyword_part = ""
         if keywords:
-            unique_kw = [
-                self._quote_search_term(keyword)
-                for keyword in dict.fromkeys(keywords)
-                if keyword.strip()
-            ]
-            if len(unique_kw) == 1:
-                keyword_part = unique_kw[0]
-            elif unique_kw:
-                keyword_part = f"({'|'.join(unique_kw)})"
+            unique_kw = [kw for kw in dict.fromkeys(keywords) if kw.strip()]
+            if unique_kw:
+                keyword_part = self._search_group(unique_kw)
+
+        if '"' in title_part and '"' in keyword_part:
+            title_part = self._quoted_group(title_terms)
+            keyword_part = self._quoted_group(unique_kw)
 
         # Combine parts
         parts = [title_part]
@@ -498,17 +492,9 @@ class NyaaClient:
         """Build an unquoted fallback query for Nyaa's stricter RSS search."""
         parts = [title.strip()]
         if keywords:
-            unique_kw = [
-                self._quote_search_term(keyword)
-                for keyword in dict.fromkeys(keywords)
-                if keyword.strip()
-            ]
+            unique_kw = [kw for kw in dict.fromkeys(keywords) if kw.strip()]
             if unique_kw:
-                parts.append(
-                    unique_kw[0]
-                    if len(unique_kw) == 1
-                    else f"({'|'.join(unique_kw)})"
-                )
+                parts.append(self._search_group(unique_kw))
         if episodes:
             unique_eps = sorted(set(episodes))
             parts.append(
@@ -517,6 +503,79 @@ class NyaaClient:
                 else f"({'|'.join(str(episode) for episode in unique_eps)})"
             )
         return " ".join(part for part in parts if part)
+
+    def build_episode_query(
+        self,
+        titles: List[str],
+        season: int,
+        episode: int,
+        absolute_episode: Optional[int] = None,
+    ) -> str:
+        """Build one query for the ways release groups number a TV episode.
+
+        Phrases keep releases of other episodes out of the 75 results that one
+        Nyaa RSS response can hold.
+
+        Args:
+            titles: List of title variants to search for
+            season: Season number
+            episode: Episode number within the season
+            absolute_episode: Episode number counted from the start of the series
+
+        Returns:
+            Query string, or an empty string without titles
+
+        Example:
+            titles=["Show"], season=2, episode=1, absolute_episode=13
+            -> ("Show"|"Show") ("S02E01"|"S2 - 01"|...|"- 13"|"S01E13") (1|13)
+        """
+        title_terms = [t for t in titles if t.strip()]
+        if not title_terms:
+            return ""
+        phrases = [
+            f"S{season:02d}E{episode:02d}",
+            f"S{season} - {episode:02d}",
+            f"S{season:02d} - {episode:02d}",
+            f"{self._ordinal(season)} Season - {episode:02d}",
+            f"Season {season} - {episode:02d}",
+        ]
+        numbers = [episode]
+        if absolute_episode:
+            phrases += [f"- {absolute_episode:02d}", f"S01E{absolute_episode:02d}"]
+            numbers.append(absolute_episode)
+        # Nyaa needs one unquoted term, and every phrase contains one of these.
+        unquoted = "|".join(str(number) for number in dict.fromkeys(numbers))
+        return (
+            f"{self._quoted_group(title_terms)} {self._quoted_group(phrases)} "
+            + (f"({unquoted})" if "|" in unquoted else unquoted)
+        )
+
+    def _ordinal(self, number: int) -> str:
+        """Return a number with its English ordinal suffix."""
+        if number % 100 in {11, 12, 13}:
+            return f"{number}th"
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(number % 10, "th")
+        return f"{number}{suffix}"
+
+    def _search_group(self, terms: List[str]) -> str:
+        """Join terms with OR. Nyaa finds nothing if only some are quoted."""
+        quoted = [self._quote_search_term(term) for term in terms]
+        if len(quoted) == 1:
+            return quoted[0]
+        if any(term.startswith('"') for term in quoted):
+            return self._quoted_group(terms)
+        return f"({'|'.join(quoted)})"
+
+    def _quoted_group(self, terms: List[str]) -> str:
+        """Join quoted terms with OR.
+
+        Nyaa ignores a lone quoted term next to a quoted group, so a single term
+        is repeated to make it a group too.
+        """
+        unique = list(dict.fromkeys(term.replace('"', "").strip() for term in terms))
+        if len(unique) == 1:
+            unique *= 2
+        return "(" + "|".join(f'"{term}"' for term in unique) + ")"
 
     def _quote_search_term(self, term: str) -> str:
         """Quote a Nyaa search term when it must be matched as a phrase."""

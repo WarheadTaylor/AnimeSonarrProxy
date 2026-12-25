@@ -9,6 +9,11 @@ import aniparse
 
 logger = logging.getLogger(__name__)
 
+# aniparse reads only the first number of "01 ~ 12".
+EPISODE_RANGE = re.compile(r"(?<![\d.])\d{1,4}\s*~\s*\d{1,4}(?![\d.])")
+# Picture sizes such as 1920x1080 look like years.
+PICTURE_SIZE = re.compile(r"(?<!\d)\d{3,4}\s*[x×]\s*\d{3,4}(?!\d)", re.IGNORECASE)
+
 
 @dataclass
 class ParsedRelease:
@@ -32,6 +37,8 @@ class ParsedRelease:
         """Whether the parsed title appears to be a batch or episode range."""
         lowered = self.original_title.lower()
         if any(term in lowered for term in ("batch", "complete", "season pack")):
+            return True
+        if EPISODE_RANGE.search(lowered):
             return True
         return bool(self.episode_ranges)
 
@@ -60,6 +67,8 @@ class ReleaseParser:
             release.episode_numbers = self._episode_numbers(series.get("episode"))
             release.episode_ranges = self._episode_ranges(series.get("episode"))
             release.year = self._number_from_any(series.get("year"))
+            if release.year and str(release.year) not in PICTURE_SIZE.sub(" ", title):
+                release.year = None
 
         if not release.season_numbers:
             release.season_numbers = self._season_numbers_from_text(title)
@@ -218,7 +227,8 @@ class ReleaseParser:
         return numbers
 
     def _year_from_text(self, title: str) -> Optional[int]:
-        match = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", title)
+        without_size = PICTURE_SIZE.sub(" ", title)
+        match = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", without_size)
         return int(match.group(1)) if match else None
 
     def _resolution(self, value: Any) -> Optional[str]:

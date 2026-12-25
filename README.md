@@ -41,6 +41,11 @@ See [Unraid setup](UNRAID_SETUP.md) for Unraid paths and
   constraints to providers without local metadata.
 - `/newznab?t=get` retrieves the NZB from the configured provider.
 
+For anime episodes, `/api` searches Nyaa for the season and episode (`S02E01`,
+`S2 - 01`, `2nd Season - 01`) and for the absolute number (`- 13`). For season 1,
+releases found by this search must be named exactly like the series, because arc
+seasons often restart their episode numbers.
+
 The returned RSS title is intentionally not always the original Nyaa title. The
 proxy preserves the original Nyaa title internally and returns a normalized title
 that Sonarr or Radarr can parse more reliably.
