@@ -8,7 +8,7 @@ it does not confirm which tags are currently published.
 
 | Event | Workflow behavior |
 | --- | --- |
-| Push to `2.1`, `beta`, `main`, or `master` | Build and push a branch tag and a `sha-` tag. |
+| Push to `3.0`, `beta`, `main`, or `master` | Build and push a branch tag and a `sha-` tag. |
 | Push a tag matching `v*.*.*` | Build and push semantic version tags and a `sha-` tag. |
 | Pull request targeting `beta`, `main`, or `master` | Build both platforms without pushing an image. |
 | Manual workflow dispatch | Build and push for the selected ref. |
@@ -29,8 +29,11 @@ Use [the README setup](../README.md#quick-start-with-docker-compose) or the
 To select a branch build, change the Compose image entry, for example:
 
 ```yaml
-image: ghcr.io/warheadtaylor/animesonarrproxy:2.1
+image: ghcr.io/warheadtaylor/animesonarrproxy:3.0
 ```
+
+The `3.0` tag is the test build of the next release. `latest` is built only from the
+default branch, so testing `3.0` does not affect `latest` users.
 
 Pull and recreate the service after changing its tag:
 
