@@ -1,6 +1,6 @@
 """Regression coverage for the direct Nyaa search and Torznab rendering flow."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from xml.etree import ElementTree as ET
 
 import pytest
@@ -1039,3 +1039,178 @@ def test_torznab_caps_exposes_live_action_category():
     assert live_action is not None
     assert tv_search is not None
     assert "cat" in tv_search.attrib["supportedParams"].split(",")
+
+
+class QueryNyaaClient(RecordingNyaaClient):
+    """Fake Nyaa client returning different results for each direct query."""
+
+    def __init__(self, results_by_query: dict[str, list[SearchResult]]):
+        super().__init__([])
+        self.results_by_query = results_by_query
+
+    async def search(self, query, limit=None, categories=None):
+        """Record the query and return the results registered for it."""
+        await super().search(query, limit, categories)
+        return self.results_by_query.get(query, [])
+
+
+def make_recent(title: str, age_hours: int, seeders: int = 10) -> SearchResult:
+    """Create a release published a number of hours before a fixed time."""
+    published = datetime(2026, 1, 31, tzinfo=timezone.utc) - timedelta(hours=age_hours)
+    return make_result(title, pub_date=published, seeders=seeders)
+
+
+async def request_movies(
+    monkeypatch, nyaa: RecordingNyaaClient, **params
+) -> ET.Element:
+    """Send a movie request through the endpoint and return the parsed RSS."""
+    monkeypatch.setattr(core_module, "metadata_resolver", FakeMetadataResolver())
+    monkeypatch.setattr(core_module, "nyaa_client", nyaa)
+    request = {
+        "q": None,
+        "tvdbid": None,
+        "season": None,
+        "ep": None,
+        "tmdbid": None,
+        "imdbid": None,
+        "year": None,
+        "cat": "2000,2060",
+        "limit": 100,
+        "offset": 0,
+        **params,
+    }
+    response = await torznab_module.torznab_api(
+        t="movie", apikey=torznab_module.settings.API_KEY, **request
+    )
+    return ET.fromstring(response.body)
+
+
+def item_titles(root: ET.Element) -> list[str]:
+    """Return the RSS item titles in feed order."""
+    return [item.findtext("title", "") for item in root.findall(".//item")]
+
+
+@pytest.mark.asyncio
+async def test_movie_rss_merges_recent_movies_newest_first(monkeypatch):
+    """An ID-less movie request returns recent movies ordered by date, not seeders."""
+    movie_query, year_query = core_module.RECENT_MOVIE_QUERIES
+    both = make_recent("[Group] Some Saga: The Movie (2019) (BD 1080p)", 5)
+    nyaa = QueryNyaaClient(
+        {
+            movie_query: [
+                make_recent("Older.Tale.The.Movie.2026.1080p.BluRay.x265-GRP", 48, 900),
+                both,
+            ],
+            year_query: [both, make_recent("[Group] New Dawn (2026) [1080p]", 1, 2)],
+        }
+    )
+
+    root = await request_movies(monkeypatch, nyaa)
+
+    assert item_titles(root) == [
+        "[Group] New Dawn (2026) [1080p]",
+        "[Group] Some Saga: The Movie (2019) (BD 1080p)",
+        "Older.Tale.The.Movie.2026.1080p.BluRay.x265-GRP",
+    ]
+    assert not nyaa.search_multi_calls
+    assert [call["query"] for call in nyaa.search_calls] == [movie_query, year_query]
+    assert all(call["categories"] == [2000, 2060] for call in nyaa.search_calls)
+    for item in root.findall(".//item"):
+        assert [
+            attr.attrib["value"]
+            for attr in item.findall(f"{{{TORZNAB_NS}}}attr")
+            if attr.attrib["name"] == "category"
+        ] == ["2000", "2060"]
+
+
+@pytest.mark.asyncio
+async def test_movie_rss_excludes_episodes_seasons_and_packs(monkeypatch):
+    """TV releases that mention a movie or a year must not reach Radarr."""
+    movie = "[Group] New Dawn (2026) [1080p]"
+    titles = [
+        "[SubsPlease] Keroro Gunsou (2026) - 12 (1080p) [B0DCE5E1].mkv",
+        "Saga of Tanya the Evil S02E07 1080p CR WEB-DL (Youjo Senki Movie)",
+        "[ToonsHub] Red River 2026 S01 1080p CR WEB-DL AAC2.0 H.264",
+        "[SubsPlease] Some Show (2026) (01-12) (1080p) [Batch]",
+        "Space Machine (1980) - TV series (480p x264)",
+        "[Group] Bocchi the Rock! (Series + Movies) [1080p]",
+        "[Group] Princess Principal (Movies + Specials) (BD 1080p)",
+        movie,
+    ]
+    nyaa = RecordingNyaaClient([make_recent(t, i) for i, t in enumerate(titles)])
+
+    assert item_titles(await request_movies(monkeypatch, nyaa)) == [movie]
+
+
+@pytest.mark.asyncio
+async def test_movie_rss_pages_do_not_repeat(monkeypatch):
+    """Offset and limit walk the whole feed once and then return an empty page."""
+    releases = [make_recent(f"[G] Film{chr(65 + i)} (2026) [BD]", i) for i in range(5)]
+    nyaa = RecordingNyaaClient(releases)
+
+    pages = [
+        item_titles(await request_movies(monkeypatch, nyaa, limit=2, offset=offset))
+        for offset in (0, 2, 4, 6)
+    ]
+
+    assert [len(page) for page in pages] == [2, 2, 1, 0]
+    assert sum(pages, []) == [release.title for release in releases]
+
+
+@pytest.mark.asyncio
+async def test_movie_rss_feed_can_exceed_one_page(monkeypatch):
+    """The per-query result cap must not cut off the second Radarr page."""
+    nyaa = RecordingNyaaClient(
+        [
+            make_result(
+                "[Group] New Dawn (2026) [1080p]", guid=f"https://nyaa.si/view/{i}"
+            )
+            for i in range(130)
+        ]
+    )
+
+    first = await request_movies(monkeypatch, nyaa)
+    second = await request_movies(monkeypatch, nyaa, offset=100)
+
+    guids = [
+        item.findtext("guid") for root in (first, second) for item in root.iter("item")
+    ]
+    assert (len(guids), len(set(guids))) == (130, 130)
+
+
+@pytest.mark.asyncio
+async def test_movie_rss_is_empty_without_matching_releases(monkeypatch):
+    """No fixed title stands in for the feed when Nyaa has nothing to return."""
+    nyaa = RecordingNyaaClient([])
+
+    assert item_titles(await request_movies(monkeypatch, nyaa)) == []
+    assert nyaa.search_multi_calls == []
+    assert [query for query, _ in nyaa.search_queries] == list(
+        core_module.RECENT_MOVIE_QUERIES
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"tmdbid": 916224},
+        {"imdbid": "tt16428256"},
+        {"q": "Suzume", "year": 2022},
+    ],
+)
+async def test_movie_requests_with_id_or_query_still_search_titles(monkeypatch, params):
+    """Requests naming a movie keep the metadata, matching, and seeder ranking path."""
+    nyaa = RecordingNyaaClient(
+        [
+            make_recent("[Low] Suzume (2022) [1080p][BDRip]", 1, seeders=1),
+            make_recent("[High] Suzume (2022) [1080p][BDRip]", 50, seeders=99),
+            make_recent("[Group] New Dawn (2026) [1080p]", 0),
+        ]
+    )
+
+    titles = item_titles(await request_movies(monkeypatch, nyaa, **params))
+
+    assert nyaa.search_queries == []
+    assert all(call["titles"] == ["Suzume"] for call in nyaa.search_multi_calls)
+    assert [title.rsplit("-", 1)[1] for title in titles] == ["High", "Low"]
