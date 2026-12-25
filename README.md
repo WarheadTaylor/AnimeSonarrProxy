@@ -161,6 +161,7 @@ Optional:
 | `CACHE_TTL` | `3600` |
 | `MAX_RESULTS_PER_QUERY` | `100` |
 | `TORZNAB_DEFAULT_LANGUAGE` | `English` |
+| `STRICT_MATCHING` | `off`; see [strict matching](#strict-matching) |
 | `LOG_LEVEL` | `INFO` |
 
 Time values are in seconds. `ANIME_DB_UPDATE_INTERVAL` controls the database age
@@ -180,6 +181,34 @@ section. A value in `.env` alone does not pass an unlisted variable to the conta
 
 Use a JSON array for `DRAMA_METADATA_SOURCE_ORDER`. Newznab category settings
 accept a JSON array or comma-separated IDs.
+
+### Strict matching
+
+`STRICT_MATCHING` adds experimental checks to releases that already match. They can
+only remove results.
+
+| Value | Effect |
+| --- | --- |
+| `off` | No extra checks. |
+| `shadow` | Results do not change. Each release the checks would remove is logged. |
+| `on` | The checks remove releases and log each one. |
+
+- **Title:** the requested title must be a whole name in the release. `Air` no longer
+  matches `Fairy Tail`. Text after the title is allowed, so `Dragon Ball` still
+  matches `Dragon Ball Super`. Movies use this check only.
+- **Episode:** an absolute number up to 30 does not match a release that names a
+  different season. Releases that name season 1 always pass.
+- **Special:** `OVA`, `OAD`, and `Special` must be whole words, and an explicit
+  `S00E05` must match the requested number. A matching episode title always passes.
+
+Use `shadow` with `LOG_LEVEL=INFO` before you turn the checks on, then read the log:
+
+```bash
+docker compose logs animesonarrproxy | grep "Strict matching would reject"
+```
+
+Each line gives the check, the requested episode, and the original release title. If
+a line names a release that you wanted, do not use `on`.
 
 ## Sonarr Torznab setup
 

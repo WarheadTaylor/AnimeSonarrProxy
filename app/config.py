@@ -2,7 +2,7 @@
 
 import json
 from pathlib import Path
-from typing import Annotated, Any, List, Optional
+from typing import Annotated, Any, List, Literal, Optional
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, Field, field_validator
@@ -157,6 +157,8 @@ class Settings(BaseSettings):
     TORZNAB_DEFAULT_LANGUAGE: Optional[str] = (
         "English"  # Language metadata to attach to anime releases
     )
+    # off: no strict checks; shadow: log what they would reject; on: reject it
+    STRICT_MATCHING: Literal["off", "shadow", "on"] = "off"
 
     # Logging
     LOG_LEVEL: str = "INFO"
