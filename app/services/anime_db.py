@@ -1,360 +1,491 @@
-"""anime-offline-database handler for offline title mapping."""
+"""Local anime title lookup by TVDB, TMDB movie, and IMDb ID.
 
+Fribb/anime-lists maps those IDs to AniDB, MyAnimeList, and AniList entries but
+has no titles. anime-offline-database has titles but none of the manager IDs.
+Both files are stored as downloaded and joined in memory at startup.
+"""
+
+import asyncio
 import json
 import logging
+import os
+import re
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Dict, List
-from datetime import datetime, timedelta
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+
 import httpx
 
 from app.config import settings
-from app.models import AnimeTitle
 
 logger = logging.getLogger(__name__)
 
+READ_CHUNK_CHARS = 1 << 20
+MAX_ENTRY_CHARS = 8 << 20
+MIN_TITLE_LENGTH = 3
 
-def _is_latin_script(text: str) -> bool:
+# Fribb merges its sources on the AniDB ID, so that ID is the best evidence.
+JOIN_FIELDS = (
+    ("anidb.net", "anidb_id"),
+    ("myanimelist.net", "mal_id"),
+    ("anilist.co", "anilist_id"),
+)
+SOURCE_ID = re.compile(r"(anidb\.net|myanimelist\.net|anilist\.co)/\D*(\d+)")
+SERIES_KINDS = {"TV", "ONA", "UNKNOWN"}
+
+
+def iter_json_array(path: Path, start: str) -> Iterator[Dict[str, Any]]:
+    """Yield the objects of one JSON array without loading the whole file.
+
+    Args:
+        path: JSON file to read.
+        start: Pattern that ends at the opening bracket of the array.
+
+    Raises:
+        ValueError: If the array is missing, malformed, or truncated.
     """
-    Check if a string is primarily Latin script (ASCII letters, common accents).
-
-    Returns True if the majority of alphabetic characters are Latin-based,
-    making the title suitable for searching on sites like Nyaa.
-
-    Allows: ASCII letters, common European accented chars, numbers, punctuation.
-    Rejects: CJK, Cyrillic, Arabic, Hebrew, Telugu, Thai, etc.
-    """
-    if not text:
-        return False
-
-    latin_count = 0
-    non_latin_count = 0
-
-    for char in text:
-        if char.isalpha():
-            # Basic Latin (A-Za-z) and Latin Extended (accented chars like é, ü, ñ)
-            code = ord(char)
-            if (
-                0x0041 <= code <= 0x007A  # Basic Latin
-                or 0x00C0 <= code <= 0x024F  # Latin Extended-A/B
-                or 0x1E00 <= code <= 0x1EFF
-            ):  # Latin Extended Additional
-                latin_count += 1
-            else:
-                non_latin_count += 1
-
-    # If no alphabetic chars, consider it neutral (e.g., just numbers)
-    if latin_count + non_latin_count == 0:
-        return True
-
-    # Require majority Latin (>50%)
-    return latin_count > non_latin_count
+    decoder = json.JSONDecoder()
+    with open(path, "r", encoding="utf-8") as file:
+        buffer = file.read(READ_CHUNK_CHARS)
+        match = re.search(start, buffer)
+        if not match:
+            raise ValueError("JSON array not found")
+        position = match.end()
+        while True:
+            while position < len(buffer) and buffer[position] in " \t\r\n,":
+                position += 1
+            if buffer[position : position + 1] == "]":
+                return
+            try:
+                entry, position = decoder.raw_decode(buffer, position)
+            except json.JSONDecodeError as exc:
+                # The entry can continue in the next chunk.
+                chunk = file.read(READ_CHUNK_CHARS)
+                if not chunk or len(buffer) - position > MAX_ENTRY_CHARS:
+                    raise ValueError("JSON array is malformed or truncated") from exc
+                buffer = buffer[position:] + chunk
+                position = 0
+                continue
+            if not isinstance(entry, dict):
+                raise ValueError("JSON array contains a non-object entry")
+            yield entry
 
 
-class AnimeOfflineDatabase:
-    """Handles anime-offline-database operations."""
+def iter_id_mappings(path: Path) -> Iterator[Dict[str, Any]]:
+    """Yield Fribb/anime-lists entries."""
+    return iter_json_array(path, r"^\s*\[")
 
-    def __init__(self):
-        self.db_path = settings.DATA_DIR / "anime-offline-database.json"
-        self.data: Dict = {}
-        self.last_update: Optional[datetime] = None
-        self._tvdb_index: Dict[int, Dict] = {}
-        self._tmdb_index: Dict[int, Dict] = {}  # For movie lookups
 
-    async def initialize(self):
-        """Initialize database - load or download if needed."""
-        if self.db_path.exists():
-            await self._load_from_file()
-            # Check if update needed
-            if self._needs_update():
-                await self.update_database()
-        else:
-            await self.update_database()
+def iter_title_entries(path: Path) -> Iterator[Dict[str, Any]]:
+    """Yield anime-offline-database entries."""
+    return iter_json_array(path, r'"data"\s*:\s*\[')
 
-    def _needs_update(self) -> bool:
-        """Check if database needs updating."""
-        if not self.last_update:
-            return True
-        elapsed = datetime.utcnow() - self.last_update
-        return elapsed.total_seconds() > settings.ANIME_DB_UPDATE_INTERVAL
 
-    async def update_database(self):
-        """Download latest anime-offline-database."""
-        logger.info(f"Downloading anime-offline-database from {settings.ANIME_DB_URL}")
-        try:
-            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-                response = await client.get(settings.ANIME_DB_URL)
-                response.raise_for_status()
+def _is_id_mapping(entry: Dict[str, Any]) -> bool:
+    return isinstance(entry.get("tvdb_id"), int)
 
-                self.data = response.json()
 
-                # Save to file
-                settings.DATA_DIR.mkdir(parents=True, exist_ok=True)
-                with open(self.db_path, "w", encoding="utf-8") as f:
-                    json.dump(self.data, f, ensure_ascii=False, indent=2)
+def _is_title_entry(entry: Dict[str, Any]) -> bool:
+    return isinstance(entry.get("title"), str) and bool(entry.get("sources"))
 
-                self.last_update = datetime.utcnow()
-                self._build_tvdb_index()
-                logger.info(
-                    f"Successfully updated anime-offline-database with {len(self.data.get('data', []))} entries"
-                )
-        except Exception as e:
-            logger.error(f"Failed to update anime-offline-database: {e}")
-            # If we have existing data, continue using it
-            if not self.data and self.db_path.exists():
-                await self._load_from_file()
 
-    async def _load_from_file(self):
-        """Load database from local file."""
-        try:
-            with open(self.db_path, "r", encoding="utf-8") as f:
-                self.data = json.load(f)
-            self.last_update = datetime.fromtimestamp(self.db_path.stat().st_mtime)
-            self._build_tvdb_index()
-            logger.info(
-                f"Loaded anime-offline-database with {len(self.data.get('data', []))} entries"
-            )
-        except Exception as e:
-            logger.error(f"Failed to load anime-offline-database: {e}")
-            self.data = {}
+@dataclass(frozen=True)
+class DataFile:
+    """One downloaded data file and the checks it must pass before use."""
 
-    def _build_tvdb_index(self):
-        """Build TVDB and TMDB ID indexes for fast lookups."""
-        self._tvdb_index = {}
-        self._tmdb_index = {}
-        for anime in self.data.get("data", []):
-            sources = anime.get("sources", [])
-            for source in sources:
-                if "thetvdb.com/series/" in source:
-                    try:
-                        # Extract TVDB ID from URL
-                        tvdb_id = int(source.split("/")[-1])
-                        self._tvdb_index[tvdb_id] = anime
-                    except (ValueError, IndexError):
-                        continue
-                elif "themoviedb.org/movie/" in source:
-                    try:
-                        # Extract TMDB movie ID from URL
-                        tmdb_id = int(source.split("/")[-1])
-                        self._tmdb_index[tmdb_id] = anime
-                    except (ValueError, IndexError):
-                        continue
+    name: str
+    url_setting: str
+    iter_entries: Callable[[Path], Iterator[Dict[str, Any]]]
+    is_usable: Callable[[Dict[str, Any]], bool]
 
-    def get_by_tvdb_id(self, tvdb_id: int) -> Optional[Dict]:
-        """Get anime entry by TVDB ID."""
-        return self._tvdb_index.get(tvdb_id)
+    @property
+    def path(self) -> Path:
+        """Return the stored file location."""
+        return settings.DATA_DIR / f"{self.name}.json"
 
-    def get_by_tmdb_id(self, tmdb_id: int) -> Optional[Dict]:
-        """Get anime movie entry by TMDB ID."""
-        return self._tmdb_index.get(tmdb_id)
 
-    def extract_ids(self, anime: Dict) -> Dict[str, Optional[int]]:
-        """Extract AniDB, AniList and MAL IDs from anime entry."""
-        ids = {"anidb_id": None, "anilist_id": None, "mal_id": None}
+ID_MAPPINGS = DataFile(
+    "fribb-anime-lists", "ANIME_ID_MAPPING_URL", iter_id_mappings, _is_id_mapping
+)
+TITLES = DataFile(
+    "anime-offline-database", "ANIME_DB_URL", iter_title_entries, _is_title_entry
+)
 
-        for source in anime.get("sources", []):
-            if (
-                "anidb.net/anime/" in source
-                or "anidb.net/perl-bin/animedb.pl?show=anime&aid=" in source
-            ):
-                try:
-                    # Handle both formats:
-                    # https://anidb.net/anime/12345
-                    # https://anidb.net/perl-bin/animedb.pl?show=anime&aid=12345
-                    if "aid=" in source:
-                        aid_str = source.split("aid=")[-1].split("&")[0]
-                        ids["anidb_id"] = int(aid_str)
-                    else:
-                        ids["anidb_id"] = int(source.split("/")[-1])
-                except (ValueError, IndexError):
-                    pass
-            elif "anilist.co/anime/" in source:
-                try:
-                    ids["anilist_id"] = int(source.split("/")[-1])
-                except (ValueError, IndexError):
-                    pass
-            elif "myanimelist.net/anime/" in source:
-                try:
-                    ids["mal_id"] = int(source.split("/")[-1])
-                except (ValueError, IndexError):
-                    pass
 
-        return ids
+@dataclass(slots=True, eq=False)
+class AnimeEntry:
+    """The mapping and title fields kept for one anime entry."""
 
-    def extract_movie_ids(self, anime: Dict) -> Dict[str, Optional[any]]:
-        """Extract TMDB, IMDb, AniDB, AniList and MAL IDs from anime movie entry."""
-        ids = {
-            "tmdb_id": None,
-            "imdb_id": None,  # String like "tt1234567"
-            "anidb_id": None,
-            "anilist_id": None,
-            "mal_id": None,
+    kind: str
+    tvdb_id: Optional[int]
+    season: Optional[int]  # None when TVDB numbers the show as one long run
+    offset: int  # TVDB episode number = entry episode number + offset
+    movie_ids: Tuple[int, ...]
+    imdb_ids: Tuple[str, ...]
+    slug: str
+    join_rank: int = len(JOIN_FIELDS)
+    title: str = ""
+    english: str = ""
+    episodes: int = 0
+    year: Optional[int] = None
+
+    @property
+    def is_series(self) -> bool:
+        """Return whether this is a main series, not an OVA, special, or movie."""
+        return self.kind in SERIES_KINDS
+
+    @property
+    def names(self) -> List[str]:
+        """Return distinct titles long enough to identify a release."""
+        names: Dict[str, str] = {}
+        for name in (self.title, self.english):
+            key = _title_key(name)
+            if len(key) >= MIN_TITLE_LENGTH:
+                names.setdefault(key, name)
+        return list(names.values())
+
+    @property
+    def display_title(self) -> str:
+        """Return the English title managers are most likely to recognize."""
+        return self.english or self.title
+
+    def covers(self, episode: int) -> bool:
+        """Return whether a TVDB episode number falls inside this entry."""
+        if episode <= self.offset:
+            return False
+        return not self.episodes or episode <= self.offset + self.episodes
+
+
+@dataclass
+class SeriesMatch:
+    """Local titles for one requested episode, grouped by what they identify."""
+
+    series_title: str
+    year: Optional[int] = None
+    # Titles for the whole series.
+    series_titles: List[str] = field(default_factory=list)
+    # Titles only for the season, cour, or special that has the episode.
+    entry_titles: List[str] = field(default_factory=list)
+    # Short season forms used in releases, such as "Title S2".
+    season_aliases: List[str] = field(default_factory=list)
+    # Episode number inside the entry named by entry_titles.
+    entry_episode: Optional[int] = None
+
+
+@dataclass
+class MovieMatch:
+    """Local titles for one movie."""
+
+    title: str
+    titles: List[str]
+    year: Optional[int] = None
+
+
+def _title_key(title: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", title.casefold())
+
+
+def _slug(title: str) -> str:
+    without_apostrophes = re.sub(r"['’.]", "", title.casefold())
+    return re.sub(r"[^a-z0-9]+", "-", without_apostrophes).strip("-")
+
+
+def _is_latin(title: str) -> bool:
+    """Return whether every letter is Latin, so release matching keeps the title."""
+    return all(
+        ord(char) < 0x0250 or 0x1E00 <= ord(char) <= 0x1EFF
+        for char in title
+        if char.isalpha()
+    )
+
+
+def _as_int(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _as_list(value: Any) -> List[Any]:
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def _tvdb_number(entry: Dict[str, Any], key: str) -> Optional[int]:
+    """Read the TVDB part of a Fribb season or episode_offset object."""
+    value = entry.get(key)
+    return _as_int(value.get("tvdb")) if isinstance(value, dict) else None
+
+
+class AnimeDatabase:
+    """Joins downloaded ID mappings to titles and answers ID lookups."""
+
+    def __init__(self) -> None:
+        self._by_tvdb: Dict[int, List[AnimeEntry]] = {}
+        self._by_tmdb_movie: Dict[int, List[AnimeEntry]] = {}
+        self._by_imdb: Dict[str, List[AnimeEntry]] = {}
+
+    async def initialize(self) -> None:
+        """Refresh missing or old files, then build the lookup indexes.
+
+        A failed refresh keeps the stored file. Startup continues with empty
+        indexes when no usable file is available.
+        """
+        attempted = {
+            source for source in (ID_MAPPINGS, TITLES) if self._is_stale(source)
         }
+        await asyncio.gather(*(self._refresh(source) for source in attempted))
 
-        for source in anime.get("sources", []):
-            if "themoviedb.org/movie/" in source:
-                try:
-                    ids["tmdb_id"] = int(source.split("/")[-1])
-                except (ValueError, IndexError):
-                    pass
-            elif "imdb.com/title/" in source:
-                try:
-                    # Extract IMDb ID (e.g., "tt1234567")
-                    imdb_part = source.split("/title/")[-1]
-                    ids["imdb_id"] = imdb_part.rstrip("/").split("/")[0]
-                except (ValueError, IndexError):
-                    pass
-            elif (
-                "anidb.net/anime/" in source
-                or "anidb.net/perl-bin/animedb.pl?show=anime&aid=" in source
-            ):
-                try:
-                    if "aid=" in source:
-                        aid_str = source.split("aid=")[-1].split("&")[0]
-                        ids["anidb_id"] = int(aid_str)
-                    else:
-                        ids["anidb_id"] = int(source.split("/")[-1])
-                except (ValueError, IndexError):
-                    pass
-            elif "anilist.co/anime/" in source:
-                try:
-                    ids["anilist_id"] = int(source.split("/")[-1])
-                except (ValueError, IndexError):
-                    pass
-            elif "myanimelist.net/anime/" in source:
-                try:
-                    ids["mal_id"] = int(source.split("/")[-1])
-                except (ValueError, IndexError):
-                    pass
+        # A damaged file can be recent, so replace it regardless of its age.
+        while (unreadable := self._load()) and unreadable not in attempted:
+            attempted.add(unreadable)
+            await self._refresh(unreadable)
 
-        return ids
-
-    def extract_titles(self, anime: Dict) -> AnimeTitle:
-        """Extract all title variations from anime entry."""
-        title = anime.get("title", "")
-        synonyms = anime.get("synonyms", [])
-
-        return AnimeTitle(
-            romaji=title,
-            english=None,  # anime-offline-database doesn't separate these
-            native=None,
-            synonyms=synonyms,
+    def get_series(
+        self, tvdb_id: int, season: int, episode: int
+    ) -> Optional[SeriesMatch]:
+        """Get titles for a TVDB episode, or None when none are known."""
+        entries = self._by_tvdb.get(tvdb_id, [])
+        regular = [entry for entry in entries if entry.season != 0]
+        main = [entry for entry in regular if entry.is_series] or regular
+        series = min(
+            main,
+            key=lambda entry: (entry.season or 0, entry.offset, entry.kind != "TV"),
+            default=None,
         )
 
-    def get_all_titles(self, anime: Dict) -> List[str]:
-        """
-        Get all unique title variations as a flat list.
+        entry = (
+            self._special_entry(entries, episode)
+            if season == 0
+            else self._season_entry(regular, season, episode)
+        )
+        source = series or entry
+        if source is None:
+            return None
 
-        Titles are ordered with Latin-script titles first (for searchability),
-        followed by non-Latin titles. The primary title is always first if Latin.
-        """
-        primary_title = anime.get("title", "")
-        synonyms = anime.get("synonyms", [])
+        match = SeriesMatch(series_title=source.display_title, year=source.year)
+        if series:
+            match.series_titles = series.names
+        if entry and entry is not series:
+            # Sequels such as "Nisekoi:" can differ only in punctuation. Those
+            # titles cannot tell the season apart from the series.
+            known = {_title_key(title) for title in match.series_titles}
+            match.entry_titles = [
+                title for title in entry.names if _title_key(title) not in known
+            ]
+            match.entry_episode = episode - entry.offset
+            if entry.season and entry.season > 1 and not entry.offset:
+                match.season_aliases = [
+                    f"{title} S{entry.season}" for title in match.series_titles
+                ]
+        return match
 
-        # Separate Latin and non-Latin titles
-        latin_titles = []
-        non_latin_titles = []
+    def get_movie(
+        self, tmdb_id: Optional[int] = None, imdb_id: Optional[str] = None
+    ) -> Optional[MovieMatch]:
+        """Get movie titles by TMDB movie ID, falling back to IMDb ID."""
+        for entries in (
+            self._by_tmdb_movie.get(tmdb_id, []) if tmdb_id else [],
+            self._by_imdb.get(imdb_id, []) if imdb_id else [],
+        ):
+            movies = [entry for entry in entries if entry.kind == "MOVIE"] or entries
+            # Do not guess when one ID covers several different entries.
+            if len(movies) == 1 and movies[0].names:
+                movie = movies[0]
+                return MovieMatch(movie.display_title, movie.names, movie.year)
+        return None
 
-        # Process primary title first
-        if primary_title:
-            if _is_latin_script(primary_title):
-                latin_titles.append(primary_title)
-            else:
-                non_latin_titles.append(primary_title)
+    def _special_entry(
+        self, entries: List[AnimeEntry], episode: int
+    ) -> Optional[AnimeEntry]:
+        """Return the only season 0 entry for an episode, if it is unambiguous."""
+        specials = [
+            entry for entry in entries if entry.season == 0 and entry.covers(episode)
+        ]
+        return specials[0] if len(specials) == 1 else None
 
-        # Process synonyms
-        for synonym in synonyms:
-            if synonym == primary_title:
-                continue  # Skip duplicate
-            if _is_latin_script(synonym):
-                if synonym not in latin_titles:
-                    latin_titles.append(synonym)
-            else:
-                if synonym not in non_latin_titles:
-                    non_latin_titles.append(synonym)
+    def _season_entry(
+        self, regular: List[AnimeEntry], season: int, episode: int
+    ) -> Optional[AnimeEntry]:
+        """Return the entry that best fits a regular season episode."""
+        started = [
+            entry
+            for entry in regular
+            if entry.season in (season, None) and entry.offset < episode
+        ]
+        # An OVA or special wins only for an episode that no main entry covers.
+        return max(
+            started,
+            key=lambda entry: (
+                entry.covers(episode),
+                entry.is_series,
+                entry.season is not None,
+                entry.offset,
+                entry.kind == "TV",
+            ),
+            default=None,
+        )
 
-        # Return Latin titles first, then non-Latin
-        return latin_titles + non_latin_titles
+    def _is_stale(self, source: DataFile) -> bool:
+        try:
+            age = time.time() - source.path.stat().st_mtime
+        except OSError:
+            return True
+        return age > settings.ANIME_DB_UPDATE_INTERVAL
 
-    def search_by_title(self, query: str, limit: int = 5) -> List[Dict]:
-        """
-        Search for anime entries by partial title match.
-
-        Args:
-            query: Search query (partial title)
-            limit: Maximum number of results
-
-        Returns:
-            List of matching anime entries with match scores
-        """
-        query_lower = query.lower().strip()
-        if not query_lower or len(query_lower) < 3:
-            return []
-
-        matches = []
-        query_words = set(query_lower.split())
-
-        for anime in self.data.get("data", []):
-            title = anime.get("title", "").lower()
-            synonyms = [s.lower() for s in anime.get("synonyms", [])]
-            all_titles = [title] + synonyms
-
-            best_score = 0
-
-            for t in all_titles:
-                score = 0
-
-                # Exact match
-                if query_lower == t:
-                    score = 100
-                # Query is contained in title
-                elif query_lower in t:
-                    score = 80
-                # Title starts with query
-                elif t.startswith(query_lower):
-                    score = 70
-                # Word overlap scoring
-                else:
-                    title_words = set(t.split())
-                    overlap = query_words & title_words
-                    if overlap:
-                        score = len(overlap) / max(len(query_words), 1) * 50
-
-                best_score = max(best_score, score)
-
-            if best_score > 20:
-                matches.append({"anime": anime, "score": best_score})
-
-        # Sort by score descending
-        matches.sort(key=lambda x: x["score"], reverse=True)
-
-        return [m["anime"] for m in matches[:limit]]
-
-    def get_search_titles_for_query(self, query: str) -> List[str]:
-        """
-        Try to identify anime from query and return optimal search titles.
-
-        This is useful when Sonarr sends a generic search with a long/concatenated query.
-
-        Returns only Latin-script titles suitable for searching on Nyaa/torrent sites.
-        Non-Latin titles (Telugu, Chinese, Japanese kanji, etc.) are filtered out
-        since they won't return results.
-        """
-        matches = self.search_by_title(query, limit=1)
-        if matches:
-            anime = matches[0]
-            titles = self.get_all_titles(anime)
-            # Filter to only Latin-script titles (already sorted Latin-first by get_all_titles)
-            latin_titles = [t for t in titles if _is_latin_script(t)]
-            if latin_titles:
-                # Return the main title and first synonym
-                return latin_titles[:2] if len(latin_titles) > 1 else latin_titles
-            # Fallback: if no Latin titles found, log warning and return first available
-            logger.warning(
-                f"No Latin-script titles found for anime: {anime.get('title')}"
+    async def _refresh(self, source: DataFile) -> None:
+        """Replace a stored file only after its download passes validation."""
+        url = getattr(settings, source.url_setting)
+        partial = source.path.with_suffix(".json.part")
+        logger.info("Downloading %s from %s", source.name, url)
+        try:
+            settings.DATA_DIR.mkdir(parents=True, exist_ok=True)
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+                async with client.stream("GET", url) as response:
+                    response.raise_for_status()
+                    with open(partial, "wb") as file:
+                        async for chunk in response.aiter_bytes():
+                            file.write(chunk)
+                        file.flush()
+                        os.fsync(file.fileno())
+            # Read every entry so that a truncated file is rejected.
+            usable = sum(map(source.is_usable, source.iter_entries(partial)))
+            if not usable:
+                raise ValueError("download has no usable entries")
+            os.replace(partial, source.path)
+            logger.info("Updated %s with %s usable entries", source.name, usable)
+        except Exception as exc:
+            logger.error(
+                "Failed to update %s; keeping any stored file: %s", source.name, exc
             )
-            return titles[:1] if titles else []
-        return []
+        finally:
+            try:
+                partial.unlink(missing_ok=True)
+            except OSError as exc:
+                logger.warning("Could not remove %s: %s", partial, exc)
+
+    def _load(self) -> Optional[DataFile]:
+        """Build the indexes, or return the stored file that could not be read."""
+        self._by_tvdb, self._by_tmdb_movie, self._by_imdb = {}, {}, {}
+        try:
+            by_source_id = self._read_mappings(ID_MAPPINGS.path)
+        except (OSError, ValueError) as exc:
+            logger.error("Failed to load %s: %s", ID_MAPPINGS.name, exc)
+            return ID_MAPPINGS
+        try:
+            entries = self._read_titles(TITLES.path, by_source_id)
+        except (OSError, ValueError) as exc:
+            logger.error("Failed to load %s: %s", TITLES.name, exc)
+            return TITLES
+
+        self._index(entries)
+        logger.info(
+            "Loaded anime titles for %s TVDB, %s TMDB movie, and %s IMDb movie IDs",
+            len(self._by_tvdb),
+            len(self._by_tmdb_movie),
+            len(self._by_imdb),
+        )
+        return None
+
+    def _read_mappings(self, path: Path) -> Dict[Tuple[str, int], AnimeEntry]:
+        """Read mappings that have a manager ID, keyed by their title source IDs."""
+        by_source_id: Dict[Tuple[str, int], AnimeEntry] = {}
+        for raw in iter_id_mappings(path):
+            tmdb = raw.get("themoviedb_id")
+            entry = AnimeEntry(
+                kind=str(raw.get("type") or "UNKNOWN"),
+                tvdb_id=_as_int(raw.get("tvdb_id")),
+                season=_tvdb_number(raw, "season"),
+                offset=_tvdb_number(raw, "episode_offset") or 0,
+                # TMDB numbers TV shows separately, so ignore its "tv" IDs.
+                movie_ids=tuple(
+                    movie_id
+                    for movie_id in _as_list(
+                        tmdb.get("movie") if isinstance(tmdb, dict) else None
+                    )
+                    if _as_int(movie_id)
+                ),
+                imdb_ids=tuple(
+                    imdb_id
+                    for imdb_id in _as_list(raw.get("imdb_id"))
+                    if isinstance(imdb_id, str) and re.fullmatch(r"tt\d+", imdb_id)
+                ),
+                slug=str(raw.get("anime-planet_id") or ""),
+            )
+            if not (entry.tvdb_id or entry.movie_ids or entry.imdb_ids):
+                continue
+            for host, id_field in JOIN_FIELDS:
+                source_id = _as_int(raw.get(id_field))
+                if source_id:
+                    by_source_id[host, source_id] = entry
+        return by_source_id
+
+    def _read_titles(
+        self, path: Path, by_source_id: Dict[Tuple[str, int], AnimeEntry]
+    ) -> List[AnimeEntry]:
+        """Copy titles onto the mappings and return the entries that joined."""
+        ranks = {host: rank for rank, (host, _) in enumerate(JOIN_FIELDS)}
+        for raw in iter_title_entries(path):
+            if not _is_title_entry(raw):
+                continue
+            for source in raw["sources"]:
+                match = SOURCE_ID.search(str(source))
+                if not match:
+                    continue
+                host = match.group(1)
+                entry = by_source_id.get((host, int(match.group(2))))
+                if entry and ranks[host] < entry.join_rank:
+                    entry.join_rank = ranks[host]
+                    self._set_titles(entry, raw)
+        # Several source IDs point to one entry. Keep the mapping file order.
+        return [
+            entry
+            for entry in dict.fromkeys(by_source_id.values())
+            if entry.join_rank < len(JOIN_FIELDS)
+        ]
+
+    def _set_titles(self, entry: AnimeEntry, raw: Dict[str, Any]) -> None:
+        """Keep the main title and the English title from a title entry.
+
+        Synonyms have no language labels and include many translations. The
+        Anime-Planet slug identifies the synonym used as the English title.
+        """
+        synonyms = [
+            title for title in _as_list(raw.get("synonyms")) if isinstance(title, str)
+        ]
+        latin = [title for title in [raw["title"], *synonyms] if _is_latin(title)]
+        entry.english = next(
+            (title for title in latin if entry.slug and _slug(title) == entry.slug), ""
+        )
+        entry.title = raw["title"] if _is_latin(raw["title"]) else ""
+        if not entry.title and not entry.english:
+            entry.title = next(
+                (t for t in latin if len(_title_key(t)) >= MIN_TITLE_LENGTH), ""
+            )
+        if entry.kind == "UNKNOWN":
+            entry.kind = str(raw.get("type") or "UNKNOWN")
+        entry.episodes = _as_int(raw.get("episodes")) or 0
+        season = raw.get("animeSeason")
+        entry.year = _as_int(season.get("year")) if isinstance(season, dict) else None
+
+    def _index(self, entries: List[AnimeEntry]) -> None:
+        """Index joined entries by each manager ID namespace."""
+        series_imdb_ids = {
+            imdb_id
+            for entry in entries
+            if entry.kind == "TV"
+            for imdb_id in entry.imdb_ids
+        }
+        for entry in entries:
+            if entry.tvdb_id:
+                self._by_tvdb.setdefault(entry.tvdb_id, []).append(entry)
+            for movie_id in entry.movie_ids:
+                self._by_tmdb_movie.setdefault(movie_id, []).append(entry)
+            if entry.kind == "MOVIE" or entry.movie_ids:
+                for imdb_id in entry.imdb_ids:
+                    # Recap movies can carry the IMDb ID of the whole series.
+                    if imdb_id not in series_imdb_ids:
+                        self._by_imdb.setdefault(imdb_id, []).append(entry)
 
 
 # Singleton instance
-anime_db = AnimeOfflineDatabase()
+anime_db = AnimeDatabase()

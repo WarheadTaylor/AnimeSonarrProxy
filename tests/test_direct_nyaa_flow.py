@@ -84,9 +84,7 @@ class FakeSpecialMetadataResolver:
 class FakeAnimeDb:
     """Fake anime database with no live-action mappings."""
 
-    data = {"data": []}
-
-    def get_by_tvdb_id(self, tvdb_id):
+    def get_series(self, tvdb_id, season, episode):
         """Return no anime mapping for live-action series."""
         return None
 

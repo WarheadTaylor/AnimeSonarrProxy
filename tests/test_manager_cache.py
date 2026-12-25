@@ -165,7 +165,7 @@ async def test_resolver_finds_an_episode_added_after_the_first_search(
     class EmptyAnimeDb:
         """Anime database without mappings."""
 
-        def get_by_tvdb_id(self, tvdb_id):
+        def get_series(self, tvdb_id, season, episode):
             """Return no mapping."""
             return None
 

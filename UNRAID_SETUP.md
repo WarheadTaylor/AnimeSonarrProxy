@@ -86,8 +86,8 @@ in each manager to check its connection.
 
 ## Data and updates
 
-The mounted data directory stores `anime-offline-database.json` and
-`thexem_cache.json`. Preserve this directory to retain cached metadata.
+The mounted data directory stores `anime-offline-database.json`,
+`fribb-anime-lists.json`, and `thexem_cache.json`. Preserve this directory to retain cached metadata.
 Keep your Compose file and `.env` when moving the service.
 
 To update the selected image:

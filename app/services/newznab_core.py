@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import re
+from dataclasses import replace
 from typing import Dict, List, Optional, Union
 
 from app.config import NewznabProviderSettings, settings
@@ -34,12 +35,18 @@ class NewznabCoreService:
     ) -> list[SearchResult]:
         """Search Newznab providers for a Sonarr TV request."""
         context = await metadata_resolver.resolve_tv(tvdb_id, season, episode)
-        if context is None:
-            return await self.structured_search(
+        if context is None or not context.confirmed_titles:
+            # Local titles can miss the title an upstream release uses. Trust the
+            # provider's ID match instead of filtering its results by them.
+            results = await self.structured_search(
                 {"t": "tvsearch", "tvdbid": tvdb_id, "season": season, "ep": episode},
                 limit,
                 categories,
             )
+            # Special matching ignores episode numbers, so an unconfirmed title
+            # search could return the wrong special.
+            if results or context is None or context.is_special:
+                return results
 
         providers = configured_newznab_providers()
         fallback_semaphore = asyncio.Semaphore(NEWZNAB_FALLBACK_CONCURRENCY)
@@ -173,21 +180,30 @@ class NewznabCoreService:
         categories: Optional[list[int]],
         fallback_semaphore: asyncio.Semaphore,
     ) -> list[SearchResult]:
-        """Search one provider, using title fallbacks only when TVDB search misses."""
+        """Search one provider, using title fallbacks only when TVDB search misses.
+
+        A context without confirmed titles gets title searches only. The caller has
+        already run its ID search.
+        """
         params = self._tv_params(provider, context, limit, categories)
         fallback_categories = self._categories(provider, categories)
         # Set by an account or quota error; ends this provider's requests only.
         stop = asyncio.Event()
-        primary_results = await newznab_client.search(
-            provider,
-            params[0],
-            fallback_categories=fallback_categories,
-            fetch_all=True,
-            stop=stop,
-        )
-        primary_matches = self._match_tv_results(primary_results, context)
-        if primary_matches:
-            return primary_matches
+        primary_matches: list[SearchResult] = []
+        if context.confirmed_titles:
+            primary_results = await newznab_client.search(
+                provider,
+                params[0],
+                fallback_categories=fallback_categories,
+                fetch_all=True,
+                stop=stop,
+            )
+            primary_matches = self._match_tv_results(primary_results, context)
+            # A match on a local title alone must not skip the title searches,
+            # because they can find more releases of the confirmed title.
+            confirmed = replace(context, search_titles=context.confirmed_titles)
+            if self._match_tv_results(primary_results, confirmed):
+                return primary_matches
 
         async def search_fallback(
             fallback_params: dict[str, object],
@@ -204,7 +220,7 @@ class NewznabCoreService:
         fallback_results = await asyncio.gather(
             *(search_fallback(fallback_params) for fallback_params in params[1:])
         )
-        return self._match_tv_results(
+        return primary_matches + self._match_tv_results(
             [result for batch in fallback_results for result in batch], context
         )
 
