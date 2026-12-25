@@ -1,12 +1,12 @@
 """Resolve manager requests into search contexts for Nyaa."""
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from app.config import settings
 from app.models import SeriesMetadata
-from app.services.anime_db import anime_db
+from app.services.anime_db import SeriesMatch, anime_db
 from app.services.radarr import radarr_client
 from app.services.sonarr import sonarr_client
 from app.services.thexem import thexem_client
@@ -30,6 +30,13 @@ class TvSearchContext:
     is_special: bool = False
     is_live_action: bool = False
     year: Optional[int] = None
+    # Search titles that no manager or external provider supplied.
+    local_titles: list[str] = field(default_factory=list)
+
+    @property
+    def confirmed_titles(self) -> list[str]:
+        """Return search titles supplied by a manager or external provider."""
+        return [t for t in self.search_titles if t not in self.local_titles]
 
 
 @dataclass
@@ -41,6 +48,13 @@ class MovieSearchContext:
     year: Optional[int] = None
     tmdb_id: Optional[int] = None
     imdb_id: Optional[str] = None
+    # Search titles that neither the request nor Radarr supplied.
+    local_titles: list[str] = field(default_factory=list)
+
+    @property
+    def confirmed_titles(self) -> list[str]:
+        """Return search titles supplied by the request or Radarr."""
+        return [t for t in self.search_titles if t not in self.local_titles]
 
 
 class MetadataResolver:
@@ -61,8 +75,7 @@ class MetadataResolver:
                     tvdb_id
                 )
 
-        anime = anime_db.get_by_tvdb_id(tvdb_id)
-        titles = self._titles_from_anime(anime) if anime else []
+        titles: list[str] = []
         if series_metadata:
             titles = self._prepend_unique(
                 titles,
@@ -84,19 +97,26 @@ class MetadataResolver:
                     *metadata.alternate_titles,
                 )
 
-        if not titles:
+        local_match = anime_db.get_series(tvdb_id, season, episode)
+        if not titles and not local_match:
             logger.warning("TVDB %s could not be resolved to search titles", tvdb_id)
             return None
 
-        if is_live_action:
-            absolute_episode = None
-        else:
-            absolute_episode = (
-                episode_info.absolute_episode_number if episode_info else None
-            ) or await self._absolute_episode(tvdb_id, season, episode)
-
-        if not is_live_action and absolute_episode is None and season == 1:
-            absolute_episode = episode
+        absolute_episode = None
+        counts_whole_series = is_live_action
+        if not is_live_action:
+            if episode_info and episode_info.absolute_episode_number:
+                absolute_episode = episode_info.absolute_episode_number
+                counts_whole_series = True
+            elif season == 0 and not titles and local_match:
+                absolute_episode = local_match.entry_episode
+            else:
+                absolute_episode = await self._absolute_episode(
+                    tvdb_id, season, episode
+                )
+            if absolute_episode is None and season == 1:
+                absolute_episode = episode
+                counts_whole_series = True
 
         if not is_live_action and absolute_episode is None and season != 0:
             logger.warning(
@@ -107,20 +127,71 @@ class MetadataResolver:
             )
             return None
 
+        confirmed_titles = titles
+        returned_title = titles[0] if titles else ""
+        if local_match:
+            returned_title = returned_title or local_match.series_title
+            titles = self._dedupe(
+                titles
+                + self._local_tv_titles(
+                    local_match, season, episode, absolute_episode, counts_whole_series
+                )
+            )
+        if not titles:
+            logger.warning(
+                "TVDB %s S%02dE%02d has no title that fits its episode number",
+                tvdb_id,
+                season,
+                episode,
+            )
+            return None
+        titles = titles[:8] if is_live_action else titles[:4]
+
         return TvSearchContext(
             tvdb_id=tvdb_id,
             season=season,
             episode=episode,
             absolute_episode=absolute_episode,
             episode_title=episode_info.title if episode_info else None,
-            search_titles=titles[:8] if is_live_action else titles[:4],
+            search_titles=titles,
             returned_title=self._returned_tv_title(
-                episode_info, series_metadata, titles[0]
+                episode_info, series_metadata, returned_title
             ),
             is_special=season == 0 or bool(episode_info and episode_info.is_special),
             is_live_action=is_live_action,
-            year=self._metadata_year(series_metadata, external_metadata, anime),
+            year=self._metadata_year(
+                series_metadata,
+                external_metadata,
+                # A local year must not reject releases of a confirmed title.
+                None if confirmed_titles else local_match,
+            ),
+            local_titles=[t for t in titles if t not in confirmed_titles],
         )
+
+    def _local_tv_titles(
+        self,
+        match: SeriesMatch,
+        season: int,
+        episode: int,
+        absolute_episode: Optional[int],
+        counts_whole_series: bool,
+    ) -> list[str]:
+        """Choose local titles that fit the way the episode number is counted.
+
+        Sonarr's absolute number counts from the start of the series. TheXEM's
+        number counts inside one AniDB entry, so it restarts at 1 for most
+        seasons. Searching the series title with a restarted number would
+        return an episode from season 1.
+        """
+        if counts_whole_series and season != 0:
+            return match.entry_titles + match.series_titles
+        if match.entry_episode is not None and match.entry_episode == absolute_episode:
+            return match.entry_titles + match.season_aliases
+        if season == 0 or absolute_episode is None:
+            return []
+        if absolute_episode > episode or (season == 1 and absolute_episode == episode):
+            return match.series_titles
+        return []
 
     async def resolve_movie(
         self,
@@ -139,11 +210,8 @@ class MetadataResolver:
         elif imdb_id and radarr_client.is_configured():
             movie_info = await radarr_client.get_movie_by_imdb_id(imdb_id)
 
-        anime = anime_db.get_by_tmdb_id(tmdb_id) if tmdb_id else None
-        if anime is None and imdb_id:
-            anime = self._anime_by_imdb_id(imdb_id)
-
-        titles = self._titles_from_anime(anime) if anime else []
+        local_match = anime_db.get_movie(tmdb_id, imdb_id)
+        titles: list[str] = []
         if movie_info:
             titles = self._prepend_unique(
                 titles,
@@ -155,22 +223,30 @@ class MetadataResolver:
             tmdb_id = tmdb_id or movie_info.tmdb_id
             imdb_id = imdb_id or movie_info.imdb_id
 
-        if anime:
-            year = year or anime.get("animeSeason", {}).get("year")
-
         if query:
             titles = self._prepend_unique(titles, query)
+
+        confirmed_titles = titles
+        returned_title = titles[0] if titles else ""
+        if local_match:
+            if not confirmed_titles:
+                # A local year must not reject releases of a confirmed title.
+                year = year or local_match.year
+                returned_title = local_match.title
+            titles = self._dedupe(titles + local_match.titles)
 
         if not titles:
             logger.warning("Movie request could not be resolved to search titles")
             return None
 
+        titles = titles[:4]
         return MovieSearchContext(
-            search_titles=titles[:4],
-            returned_title=movie_info.title if movie_info else titles[0],
+            search_titles=titles,
+            returned_title=movie_info.title if movie_info else returned_title,
             year=year,
             tmdb_id=tmdb_id,
             imdb_id=imdb_id,
+            local_titles=[t for t in titles if t not in confirmed_titles],
         )
 
     async def _absolute_episode(
@@ -249,34 +325,14 @@ class MetadataResolver:
         self,
         series_metadata: Optional[SeriesMetadata],
         external_metadata: list[SeriesMetadata],
-        anime,
+        local_match: Optional[SeriesMatch],
     ) -> Optional[int]:
         if series_metadata and series_metadata.year:
             return series_metadata.year
         for metadata in external_metadata:
             if metadata.year:
                 return metadata.year
-        if anime:
-            return anime.get("animeSeason", {}).get("year")
-        return None
-
-    def _anime_by_imdb_id(self, imdb_id: str) -> Optional[dict]:
-        for anime in anime_db.data.get("data", []):
-            if any(
-                f"imdb.com/title/{imdb_id}" in source
-                for source in anime.get("sources", [])
-            ):
-                return anime
-        return None
-
-    def _titles_from_anime(self, anime: Optional[dict]) -> list[str]:
-        if not anime:
-            return []
-        return self._dedupe(
-            title
-            for title in anime_db.get_all_titles(anime)
-            if self._is_searchable(title)
-        )
+        return local_match.year if local_match else None
 
     def _prepend_unique(
         self, titles: list[str], *candidates: Optional[str]
@@ -295,13 +351,6 @@ class MetadataResolver:
                 seen.add(key)
                 unique.append(cleaned)
         return unique
-
-    def _is_searchable(self, title: str) -> bool:
-        letters = [char for char in title if char.isalpha()]
-        if not letters:
-            return True
-        latin = sum(1 for char in letters if "A" <= char.upper() <= "Z")
-        return latin / len(letters) >= 0.5
 
 
 metadata_resolver = MetadataResolver()

@@ -8,6 +8,13 @@ Terms used for media searches and returned releases.
 A title variant used to find releases. Candidate titles come from manager metadata
 and anime metadata sources.
 
+**Confirmed title**:
+A search candidate title supplied by the request, a manager, TMDB, or TVmaze.
+
+**Local title**:
+A search candidate title found only by joining the downloaded ID mapping and title
+files. Newznab ID results are never filtered by local titles alone.
+
 **Source release title**:
 The original title supplied by Nyaa or an upstream Newznab provider.
 A Nyaa release title is a source release title from Nyaa.

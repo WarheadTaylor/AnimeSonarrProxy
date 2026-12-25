@@ -5,15 +5,6 @@ from pydantic import BaseModel, Field
 from datetime import datetime
 
 
-class AnimeTitle(BaseModel):
-    """Represents different title variations for an anime."""
-
-    romaji: Optional[str] = None
-    english: Optional[str] = None
-    native: Optional[str] = None
-    synonyms: List[str] = Field(default_factory=list)
-
-
 class SeriesMetadata(BaseModel):
     """Normalized series metadata from Sonarr and external providers."""
 

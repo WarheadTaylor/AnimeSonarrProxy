@@ -39,8 +39,8 @@ async def lifespan(app: FastAPI):
         settings.NYAA_TRUSTED_ONLY,
     )
 
-    # Initialize anime-offline-database
-    logger.info("Initializing anime-offline-database...")
+    # Initialize local anime ID mappings and titles
+    logger.info("Initializing anime ID mappings and titles...")
     await anime_db.initialize()
 
     # Initialize Sonarr client (optional - for episode metadata lookup)

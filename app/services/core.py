@@ -2,11 +2,15 @@
 
 import logging
 import re
-from typing import Optional
+from typing import Optional, Union
 
 from app.config import settings
 from app.models import SearchResult
-from app.services.metadata import metadata_resolver
+from app.services.metadata import (
+    MovieSearchContext,
+    TvSearchContext,
+    metadata_resolver,
+)
 from app.services.nyaa import TORZNAB_CATEGORY_LIVE_ACTION_ENGLISH, nyaa_client
 from app.services.release_matcher import release_matcher
 from app.services.release_parser import release_parser
@@ -34,8 +38,8 @@ class CoreSearchService:
             return [], {}
 
         if context.is_special:
-            results = await nyaa_client.search_multi(
-                titles=context.search_titles,
+            results = await self._search_titles(
+                context,
                 episodes=(
                     [context.absolute_episode] if context.absolute_episode else None
                 ),
@@ -44,8 +48,8 @@ class CoreSearchService:
                 categories=categories,
             )
         else:
-            results = await nyaa_client.search_multi(
-                titles=context.search_titles,
+            results = await self._search_titles(
+                context,
                 episodes=(
                     [context.absolute_episode] if context.absolute_episode else None
                 ),
@@ -82,16 +86,16 @@ class CoreSearchService:
         if context.year:
             keywords.insert(0, str(context.year))
 
-        results = await nyaa_client.search_multi(
-            titles=context.search_titles,
+        results = await self._search_titles(
+            context,
             keywords=keywords if context.year else None,
             limit=limit,
             categories=categories,
         )
         if context.year:
             results.extend(
-                await nyaa_client.search_multi(
-                    titles=context.search_titles,
+                await self._search_titles(
+                    context,
                     limit=limit,
                     categories=categories,
                 )
@@ -107,6 +111,34 @@ class CoreSearchService:
             "imdb_id": context.imdb_id,
             "year": context.year,
         }
+
+    async def _search_titles(
+        self,
+        context: Union[TvSearchContext, MovieSearchContext],
+        *,
+        limit: int,
+        episodes: Optional[list[int]] = None,
+        keywords: Optional[list[str]] = None,
+        categories: Optional[list[int]] = None,
+    ) -> list[SearchResult]:
+        """Search confirmed and local titles separately.
+
+        One Nyaa RSS response holds at most 75 releases. A shared query would
+        let releases found by local titles push out confirmed title matches.
+        """
+        results: list[SearchResult] = []
+        for titles in (context.confirmed_titles, context.local_titles):
+            if titles:
+                results.extend(
+                    await nyaa_client.search_multi(
+                        titles=titles,
+                        episodes=episodes,
+                        keywords=keywords,
+                        limit=limit,
+                        categories=categories,
+                    )
+                )
+        return results
 
     async def generic_search(
         self,
@@ -135,8 +167,6 @@ class CoreSearchService:
         series_title = re.sub(r"\s+\d{1,5}\s*$", "", query).strip()
         if not series_title:
             return self._rank(results, limit)
-
-        from app.services.metadata import TvSearchContext
 
         context = TvSearchContext(
             tvdb_id=0,

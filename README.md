@@ -82,7 +82,11 @@ keys are configured server-side and are not returned to Sonarr in RSS links.
 
 ## Metadata sources
 
-- `anime-offline-database` provides TVDB/TMDB/IMDb title mappings.
+- [Fribb/anime-lists](https://github.com/Fribb/anime-lists) maps TVDB, TMDB movie,
+  and IMDb IDs to AniDB, MyAnimeList, and AniList entries. It has no titles.
+- [anime-offline-database](https://github.com/manami-project/anime-offline-database)
+  provides titles, synonyms, and years for those entries. It has no TVDB, TMDB, or
+  IMDb IDs. The repository is archived, so its titles no longer change.
 - TheXEM provides TVDB season/episode to anime absolute episode conversion.
 - Optional Sonarr API integration confirms series title, season/episode, absolute
   episode number, and specials.
@@ -91,6 +95,22 @@ keys are configured server-side and are not returned to Sonarr in RSS links.
 
 Live-action TV metadata can also use TMDB and TVmaze. TMDB requires
 `TMDB_API_KEY`. See the configuration table for source settings.
+
+The proxy downloads both anime files to `DATA_DIR` and joins them at startup. If a
+download fails or is malformed, the proxy keeps the last good file. Without usable
+files it still starts, but it needs Sonarr or Radarr to resolve anime IDs.
+
+Titles from Sonarr and Radarr come first, and Nyaa searches run them separately from
+local titles. Without Sonarr, some requests remain unresolved:
+
+- Episodes after season 1 need an episode number from TheXEM.
+- Specials need exactly one anime entry for the requested episode.
+
+Fribb/anime-lists uses the
+[Open Database License (ODbL) 1.0](https://github.com/Fribb/anime-lists/blob/master/LICENSE).
+anime-offline-database uses ODbL 1.0 and the Database Contents License 1.0. This
+repository and its Docker image do not include either file. If you redistribute the
+downloaded data, follow those licenses.
 
 The application has no WebUI or manual mapping overrides. Prowlarr is not required.
 
@@ -157,16 +177,17 @@ Optional:
 | `NYAA_TRUSTED_ONLY` | `false` |
 | `DATA_DIR` | `/app/data` |
 | `ANIME_DB_URL` | Latest release URL in [app/config.py](app/config.py) |
+| `ANIME_ID_MAPPING_URL` | Fribb/anime-lists URL in [app/config.py](app/config.py) |
 | `ANIME_DB_UPDATE_INTERVAL` | `86400` |
 | `CACHE_TTL` | `3600` |
 | `MAX_RESULTS_PER_QUERY` | `100` |
 | `TORZNAB_DEFAULT_LANGUAGE` | `English` |
 | `LOG_LEVEL` | `INFO` |
 
-Time values are in seconds. `ANIME_DB_UPDATE_INTERVAL` controls the database age
-check at startup; there is no scheduled refresh task. `CACHE_TTL` controls TMDB
-and TVmaze caches. Nyaa has a separate 60-second cache, and TheXEM caches supported
-responses for seven days.
+Time values are in seconds. `ANIME_DB_UPDATE_INTERVAL` controls the age check for the
+ID mapping and title files at startup; there is no scheduled refresh task.
+`CACHE_TTL` controls TMDB and TVmaze caches. Nyaa has a separate 60-second cache, and
+TheXEM caches supported responses for seven days.
 
 Set `DATA_DIR=./data` for local development. Persist `/app/data` in Docker.
 `HOST` and `PORT` apply when you run `python -m app.main`. The Docker image and
@@ -175,8 +196,9 @@ external Docker port, change the port mapping, for example `8080:8000`.
 
 The supplied Compose file forwards only its listed environment variables and fixes
 some values. To use settings such as `TMDB_API_KEY`, `DRAMA_METADATA_ENABLED`,
-`DRAMA_METADATA_SOURCE_ORDER`, or `ANIME_DB_URL`, add them to its `environment`
-section. A value in `.env` alone does not pass an unlisted variable to the container.
+`DRAMA_METADATA_SOURCE_ORDER`, `ANIME_DB_URL`, or `ANIME_ID_MAPPING_URL`, add them to
+its `environment` section. A value in `.env` alone does not pass an unlisted variable
+to the container.
 
 Use a JSON array for `DRAMA_METADATA_SOURCE_ORDER`. Newznab category settings
 accept a JSON array or comma-separated IDs.
@@ -237,8 +259,9 @@ such as the NZBGeek example above. URLs must use HTTP(S); configure keys separat
 
 The Newznab proxy forwards anime ID/absolute-number searches, season searches,
 title searches, daily air dates, and RSS requests with their search parameters.
-Resolved TVDB season/episode searches retain anime title and episode mapping.
-When local metadata is missing, the upstream provider can still resolve the ID.
+TVDB season/episode searches use anime title and episode mapping when Sonarr confirms
+the series. Otherwise the proxy returns the provider's ID results unchanged. If there
+are none, it searches the provider by local anime titles, except for specials.
 
 ### Radarr Newznab setup
 

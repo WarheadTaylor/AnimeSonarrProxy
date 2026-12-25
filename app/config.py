@@ -147,7 +147,11 @@ class Settings(BaseSettings):
     ANIME_DB_URL: str = (
         "https://github.com/manami-project/anime-offline-database/releases/latest/download/anime-offline-database-minified.json"
     )
-    ANIME_DB_UPDATE_INTERVAL: int = 86400  # 24 hours in seconds
+    ANIME_ID_MAPPING_URL: str = (
+        "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json"
+    )
+    # Maximum age in seconds of both files at startup
+    ANIME_DB_UPDATE_INTERVAL: int = 86400
 
     # Cache Settings
     CACHE_TTL: int = 3600  # 1 hour

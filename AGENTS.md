@@ -35,6 +35,7 @@ isort app/
 - `app/api/torznab.py` and `app/api/newznab.py` handle the endpoints.
 - `app/services/core.py` and `app/services/newznab_core.py` coordinate searches.
 - `app/services/metadata.py` resolves titles and episode metadata.
+- `app/services/anime_db.py` downloads and joins the anime ID mapping and title files.
 - Other `app/services/` modules contain provider clients, release parsing,
   matching, and RSS rendering.
 
