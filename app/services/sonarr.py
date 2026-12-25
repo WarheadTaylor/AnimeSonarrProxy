@@ -1,14 +1,22 @@
 """Sonarr API client for episode metadata lookup."""
 
+import asyncio
 import logging
-from typing import Any, Dict, List, Optional
+from collections import defaultdict
+from time import monotonic
+from typing import Any, DefaultDict, Dict, List, Optional, Tuple
 
 import httpx
 
 from app.config import settings
 from app.models import EpisodeInfo, SeriesMetadata
+from app.services.expiring_cache import ExpiringCache
 
 logger = logging.getLogger(__name__)
+
+# Seconds before another missing episode of the same series triggers a refetch.
+# Sonarr sends several searches per episode.
+MISS_REFETCH_COOLDOWN = 60.0
 
 
 class SonarrClient:
@@ -21,10 +29,10 @@ class SonarrClient:
     def __init__(self):
         self._base_url: Optional[str] = None
         self._api_key: Optional[str] = None
-        self._series_cache: Dict[int, Dict[str, Any]] = {}  # tvdb_id -> series data
-        self._episodes_cache: Dict[
-            int, List[Dict[str, Any]]
-        ] = {}  # series_id -> episodes
+        self._series_cache = ExpiringCache("Sonarr series TVDB")
+        self._episodes_cache = ExpiringCache("Sonarr episodes for series ID")
+        self._last_miss: Dict[int, float] = {}  # tvdb_id -> confirmed miss time
+        self._miss_locks: DefaultDict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     def configure(self, base_url: Optional[str], api_key: Optional[str]):
         """Configure the Sonarr client with URL and API key."""
@@ -41,12 +49,31 @@ class SonarrClient:
         """Check if Sonarr integration is enabled and configured."""
         return bool(self._base_url and self._api_key)
 
-    async def get_series_by_tvdb_id(self, tvdb_id: int) -> Optional[Dict[str, Any]]:
+    async def _get_list(
+        self, path: str, params: Dict[str, Any], timeout: float
+    ) -> List[Dict[str, Any]]:
+        """Request a Sonarr list endpoint, raising on any unusable response."""
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.get(
+                f"{self._base_url}/api/v3/{path}",
+                params=params,
+                headers={"X-Api-Key": self._api_key},
+            )
+            response.raise_for_status()
+            data = response.json()
+        if not isinstance(data, list):
+            raise ValueError(f"expected a list from /{path}")
+        return data
+
+    async def get_series_by_tvdb_id(
+        self, tvdb_id: int, newer_than: Optional[float] = None
+    ) -> Optional[Dict[str, Any]]:
         """
         Get series information from Sonarr by TVDB ID.
 
         Args:
             tvdb_id: TVDB series ID
+            newer_than: Refetch data cached before this monotonic time
 
         Returns:
             Series data dict or None if not found
@@ -54,40 +81,19 @@ class SonarrClient:
         if not self.is_configured():
             return None
 
-        # Check cache first
-        if tvdb_id in self._series_cache:
-            logger.debug(f"Using cached series data for TVDB {tvdb_id}")
-            return self._series_cache[tvdb_id]
+        async def fetch() -> Optional[Dict[str, Any]]:
+            series_list = await self._get_list("series", {"tvdbId": tvdb_id}, 10.0)
+            if not series_list:
+                logger.debug(f"No series found in Sonarr for TVDB {tvdb_id}")
+                return None
+            series = series_list[0]
+            logger.info(
+                f"Found series in Sonarr: '{series.get('title')}' "
+                f"(ID: {series.get('id')}, TVDB: {tvdb_id})"
+            )
+            return series
 
-        try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                response = await client.get(
-                    f"{self._base_url}/api/v3/series",
-                    params={"tvdbId": tvdb_id},
-                    headers={"X-Api-Key": self._api_key},
-                )
-                response.raise_for_status()
-
-                series_list = response.json()
-
-                if series_list and len(series_list) > 0:
-                    series = series_list[0]
-                    self._series_cache[tvdb_id] = series
-                    logger.info(
-                        f"Found series in Sonarr: '{series.get('title')}' "
-                        f"(ID: {series.get('id')}, TVDB: {tvdb_id})"
-                    )
-                    return series
-                else:
-                    logger.debug(f"No series found in Sonarr for TVDB {tvdb_id}")
-                    return None
-
-        except httpx.HTTPStatusError as e:
-            logger.error(f"Sonarr API error for TVDB {tvdb_id}: {e}")
-            return None
-        except Exception as e:
-            logger.error(f"Failed to query Sonarr for TVDB {tvdb_id}: {e}")
-            return None
+        return await self._series_cache.get(tvdb_id, fetch, newer_than)
 
     async def get_series_metadata_by_tvdb_id(
         self, tvdb_id: int
@@ -160,36 +166,31 @@ class SonarrClient:
         Returns:
             List of episode data dicts
         """
+        return await self._load_episodes(series_id) or []
+
+    async def _load_episodes(
+        self, series_id: int, newer_than: Optional[float] = None
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Get a series' episodes, or None if they could not be fetched."""
         if not self.is_configured():
-            return []
+            return None
 
-        # Check cache first
-        if series_id in self._episodes_cache:
-            logger.debug(f"Using cached episodes for series ID {series_id}")
-            return self._episodes_cache[series_id]
+        async def fetch() -> List[Dict[str, Any]]:
+            episodes = await self._get_list("episode", {"seriesId": series_id}, 15.0)
+            logger.info(f"Retrieved {len(episodes)} episodes for series ID {series_id}")
+            return episodes
 
-        try:
-            async with httpx.AsyncClient(timeout=15.0) as client:
-                response = await client.get(
-                    f"{self._base_url}/api/v3/episode",
-                    params={"seriesId": series_id},
-                    headers={"X-Api-Key": self._api_key},
-                )
-                response.raise_for_status()
+        return await self._episodes_cache.get(series_id, fetch, newer_than)
 
-                episodes = response.json()
-                self._episodes_cache[series_id] = episodes
-                logger.info(
-                    f"Retrieved {len(episodes)} episodes for series ID {series_id}"
-                )
-                return episodes
-
-        except httpx.HTTPStatusError as e:
-            logger.error(f"Sonarr API error for series {series_id}: {e}")
-            return []
-        except Exception as e:
-            logger.error(f"Failed to get episodes from Sonarr: {e}")
-            return []
+    async def _load_series_and_episodes(
+        self, tvdb_id: int, newer_than: Optional[float] = None
+    ) -> Optional[Tuple[Dict[str, Any], List[Dict[str, Any]]]]:
+        """Get a series with its episodes, or None if either is unavailable."""
+        series = await self.get_series_by_tvdb_id(tvdb_id, newer_than)
+        if not series or not series.get("id"):
+            return None
+        episodes = await self._load_episodes(series["id"], newer_than)
+        return None if episodes is None else (series, episodes)
 
     async def get_episode_by_absolute_number(
         self, tvdb_id: int, absolute_ep: int
@@ -256,6 +257,10 @@ class SonarrClient:
         """
         Find episode information by TVDB ID and season/episode numbers.
 
+        Sonarr may have learned about the episode after its list was cached, so a
+        miss refetches the series and its episodes once, unless this lookup already
+        fetched them or the series had a miss within MISS_REFETCH_COOLDOWN.
+
         Args:
             tvdb_id: TVDB series ID
             season: Season number
@@ -267,26 +272,46 @@ class SonarrClient:
         if not self.is_configured():
             return None
 
-        series = await self.get_series_by_tvdb_id(tvdb_id)
-        if not series:
+        started = monotonic()
+        loaded = await self._load_series_and_episodes(tvdb_id)
+        if loaded is None:
             return None
+        found = self._match_season_episode(loaded, season, episode)
+        if found:
+            return found
 
-        series_id = series.get("id")
-        if not series_id:
+        async with self._miss_locks[tvdb_id]:
+            last_miss = self._last_miss.get(tvdb_id)
+            refetch = (
+                last_miss is None or monotonic() - last_miss >= MISS_REFETCH_COOLDOWN
+            )
+            # Look again even without a refetch: another lookup may have just done one.
+            loaded = await self._load_series_and_episodes(
+                tvdb_id, newer_than=started if refetch else None
+            )
+            found = self._match_season_episode(loaded, season, episode)
+            if refetch and not found:
+                self._last_miss[tvdb_id] = monotonic()
+
+        if not found:
+            logger.debug(
+                f"Episode S{season:02d}E{episode:02d} not found for TVDB {tvdb_id}"
+            )
+        return found
+
+    def _match_season_episode(
+        self,
+        loaded: Optional[Tuple[Dict[str, Any], List[Dict[str, Any]]]],
+        season: int,
+        episode: int,
+    ) -> Optional[EpisodeInfo]:
+        """Pick an episode by season and episode number."""
+        if loaded is None:
             return None
-
-        episodes = await self.get_episodes_by_series_id(series_id)
-        if not episodes:
-            return None
-
-        # Find episode by season and episode number
+        series, episodes = loaded
         for ep in episodes:
             if ep.get("seasonNumber") == season and ep.get("episodeNumber") == episode:
                 return EpisodeInfo.from_sonarr_response(ep, series)
-
-        logger.debug(
-            f"Episode S{season:02d}E{episode:02d} not found for TVDB {tvdb_id}"
-        )
         return None
 
     async def get_wanted_episodes_by_episode_number(
@@ -376,6 +401,7 @@ class SonarrClient:
         """Clear all cached data."""
         self._series_cache.clear()
         self._episodes_cache.clear()
+        self._last_miss.clear()
         logger.debug("Sonarr cache cleared")
 
 
