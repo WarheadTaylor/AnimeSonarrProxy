@@ -1,11 +1,37 @@
 """Release matching and manager-specific title normalization."""
 
 import re
+from dataclasses import replace
 from typing import Optional
 
 from app.models import SearchResult
 from app.services.metadata import MovieSearchContext, TvSearchContext
 from app.services.release_parser import ParsedRelease, release_parser
+
+# Stands in for a requested title while the rest of a release name is parsed.
+TITLE_PLACEHOLDER = "Requestedtitle"
+
+ROMAN_NUMERALS = {
+    "i": 1,
+    "ii": 2,
+    "iii": 3,
+    "iv": 4,
+    "v": 5,
+    "vi": 6,
+    "vii": 7,
+    "viii": 8,
+    "ix": 9,
+    "x": 10,
+    "xi": 11,
+    "xii": 12,
+    "xiii": 13,
+}
+PART_WORDS = {"movie", "film", "part", "chapter", "gekijouban"}
+
+# Packs name each movie, so a title number in one does not make it that movie.
+MOVIE_PACK_PATTERN = re.compile(
+    r"\b(?:collection|movies|films|trilogy|box\s?set)\b", re.IGNORECASE
+)
 
 
 class ReleaseMatcher:
@@ -68,6 +94,7 @@ class ReleaseMatcher:
             return None
         if not self._matched_title(parsed, context.search_titles):
             return None
+        parsed = self._without_title_numbers(parsed, context)
         if parsed.episode_numbers:
             return None
         if context.year and parsed.year and parsed.year != context.year:
@@ -79,6 +106,128 @@ class ReleaseMatcher:
                 "categories": [2000, 2060],
             }
         )
+
+    def _without_title_numbers(
+        self, parsed: ParsedRelease, context: MovieSearchContext
+    ) -> ParsedRelease:
+        """Drop numbers explained by a requested title from a parsed release.
+
+        The requested titles are blanked out by position and the rest is parsed
+        again, so the 5 in "5 Centimeters per Second - 05" is still an episode.
+        """
+        remainder = parsed.original_title
+        title_numbers: set[int] = set()
+        for title in sorted(context.search_titles, key=len, reverse=True):
+            pattern = self._numbered_title_pattern(title)
+            if not pattern:
+                continue
+            remainder, count = pattern.subn(TITLE_PLACEHOLDER, remainder)
+            if count:
+                title_numbers.update(self._title_numbers(title))
+        if not title_numbers:
+            return parsed
+
+        reparsed = release_parser.parse(remainder)
+        episode_numbers = parsed.episode_numbers
+        if (
+            title_numbers.issuperset(episode_numbers)
+            and not reparsed.episode_numbers
+            and not reparsed.is_batch
+            and not MOVIE_PACK_PATTERN.search(remainder)
+        ):
+            episode_numbers = []
+
+        group = reparsed.release_group
+        if not group or TITLE_PLACEHOLDER in group:
+            # A word of the blanked title, such as "(Not)", is not a group.
+            group = parsed.release_group
+            group = group if group and group in remainder else None
+        return replace(
+            parsed,
+            release_group=group,
+            episode_numbers=episode_numbers,
+            year=reparsed.year,
+            metadata_suffix=self._movie_metadata_suffix(remainder, context.year),
+        )
+
+    def _title_numbers(self, title: str) -> set[int]:
+        """Return the numbers written as digits or roman numerals in a title."""
+        tokens = re.findall(r"\d+|[^\W\d_]+", title.casefold())
+        return {
+            int(token) if token.isdigit() else ROMAN_NUMERALS[token]
+            for token in tokens
+            if token.isdigit() or token in ROMAN_NUMERALS
+        }
+
+    def _numbered_title_pattern(self, title: str) -> Optional[re.Pattern[str]]:
+        """Build a pattern for a title with a number, or None for other titles."""
+        tokens = list(re.finditer(r"\d+|[^\W\d_]+", title))
+        numbers = [self._title_number(tokens, index) for index in range(len(tokens))]
+        # A bare number cannot show that it is a title and not an episode.
+        if not any(numbers) or all(token.group().isdigit() for token in tokens):
+            return None
+
+        pattern = r"(?<![^\W_])"
+        for index, (token, number) in enumerate(zip(tokens, numbers)):
+            if index:
+                gap = title[tokens[index - 1].end() : token.start()]
+                pattern += self._title_gap_pattern(
+                    gap,
+                    before_number=number is not None,
+                    after_number=tokens[index - 1].group().isdigit(),
+                )
+            pattern += number or re.escape(token.group())
+        pattern += r"(?![^\W_])"
+        if numbers[-1]:
+            # "Title 3" is not the title in "Title 3.0" or "Title 3 ~ 12".
+            pattern += r"(?!\.\d{1,2}(?!\d)|\s*[~&+,]\s*\d)"
+        return re.compile(pattern, re.IGNORECASE)
+
+    def _title_number(self, tokens: list[re.Match[str]], index: int) -> Optional[str]:
+        """Return a pattern for a numeric title token, or None for a word."""
+        token = tokens[index].group().casefold()
+        after_part_word = (
+            index > 0 and tokens[index - 1].group().casefold() in PART_WORDS
+        )
+        if token.isdigit():
+            return f"0*{int(token)}" if after_part_word else token
+        # Single letters such as X are usually words unless they number a part.
+        if token in ROMAN_NUMERALS and (len(token) > 1 or after_part_word):
+            zeros = "0*" if after_part_word else ""
+            return f"(?:{token}|{zeros}{ROMAN_NUMERALS[token]})"
+        return None
+
+    def _title_gap_pattern(
+        self, gap: str, *, before_number: bool, after_number: bool
+    ) -> str:
+        """Return the separators allowed between two title tokens."""
+        if not before_number:
+            return r"[\W_]*"
+        # "Title - 2" and "[Title][2]" are episode notation, unlike "Title 2".
+        repeat = "+" if after_number else "*"
+        allowed = rf"[\s._:+/]{repeat}"
+        literal = r"\s*".join(re.escape(char) for char in gap if not char.isspace())
+        return rf"(?:{allowed}|\s*{literal}\s*)" if literal else allowed
+
+    def _movie_metadata_suffix(self, remainder: str, year: Optional[int]) -> str:
+        """Return what a release name says besides its group, title, and year."""
+        text = re.sub(
+            rf"[\[(]\s*{TITLE_PLACEHOLDER}\s*[\])]", TITLE_PLACEHOLDER, remainder
+        )
+        text = re.sub(rf"^\[(?![^\]]*{TITLE_PLACEHOLDER})[^\]]+]\s*", "", text)
+        before, _, after = text.partition(TITLE_PLACEHOLDER)
+        # Text before the title is another title unless it is bracketed metadata.
+        bracket = re.search(r"[\[(]", before)
+        text = f"{before[bracket.start() :] if bracket else ''} {after}"
+        text = text.replace(TITLE_PLACEHOLDER, "")
+        if year:
+            text = re.sub(
+                rf"\[{year}]|\({year}\)|(?<![\w(\[]){year}(?![\w)\]])",
+                "",
+                text,
+                count=1,
+            )
+        return " ".join(text.split()).lstrip(" -_.:|/,)]").rstrip(" -_|/")
 
     def _matched_title(
         self, parsed: ParsedRelease, search_titles: list[str]
