@@ -1,7 +1,7 @@
 """Pydantic models for data validation and serialization."""
 
 from typing import Optional, List, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from datetime import datetime
 
 
@@ -53,8 +53,30 @@ class EpisodeInfo(BaseModel):
     season_number: int
     episode_number: int
     absolute_episode_number: Optional[int] = None
+    scene_absolute_episode_number: Optional[int] = None
+    scene_season_number: Optional[int] = None
+    scene_episode_number: Optional[int] = None
+    series_year: Optional[int] = None
+    air_year: Optional[int] = None
     title: Optional[str] = None
     is_special: bool = False  # True if seasonNumber == 0
+
+    @field_validator(
+        "absolute_episode_number",
+        "scene_absolute_episode_number",
+        "scene_season_number",
+        "scene_episode_number",
+        mode="before",
+    )
+    @classmethod
+    def _zero_is_unknown(cls, value: Any) -> Any:
+        """Treat a zero optional number as missing, like null."""
+        return value or None
+
+    @property
+    def search_number(self) -> Optional[int]:
+        """Return the number Sonarr sends in an anime ID search."""
+        return self.scene_absolute_episode_number or self.absolute_episode_number
 
     @classmethod
     def from_sonarr_response(
@@ -62,12 +84,18 @@ class EpisodeInfo(BaseModel):
     ) -> "EpisodeInfo":
         """Create EpisodeInfo from Sonarr API response."""
         season_num = episode.get("seasonNumber", 0)
+        air_year = str(episode.get("airDate") or episode.get("airDateUtc") or "")[:4]
         return cls(
             series_id=episode.get("seriesId", 0),
             series_title=series.get("title", ""),
             season_number=season_num,
             episode_number=episode.get("episodeNumber", 0),
             absolute_episode_number=episode.get("absoluteEpisodeNumber"),
+            scene_absolute_episode_number=episode.get("sceneAbsoluteEpisodeNumber"),
+            scene_season_number=episode.get("sceneSeasonNumber"),
+            scene_episode_number=episode.get("sceneEpisodeNumber"),
+            series_year=series.get("year") or None,
+            air_year=int(air_year) if air_year.isdecimal() else None,
             title=episode.get("title"),
             is_special=(season_num == 0),
         )

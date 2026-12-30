@@ -16,6 +16,7 @@ from app.services.newznab import (
 )
 from app.services.release_matcher import release_matcher
 from app.services.release_parser import release_parser
+from app.services.strict_matching import names_extra
 
 logger = logging.getLogger(__name__)
 
@@ -163,7 +164,7 @@ class NewznabCoreService:
                 ]
                 return self._rank(matched, limit, providers)
             return self._rank(
-                self._filter_episode_mismatches(results, season, episode),
+                self._filter_episode_mismatches(results, season, episode, [query]),
                 limit,
                 providers,
             )
@@ -325,12 +326,18 @@ class NewznabCoreService:
         return categories or provider.categories or settings.NEWZNAB_DEFAULT_CATEGORIES
 
     def _filter_episode_mismatches(
-        self, results: list[SearchResult], season: int, episode: int
+        self,
+        results: list[SearchResult],
+        season: int,
+        episode: int,
+        titles: Optional[List[str]] = None,
     ) -> list[SearchResult]:
         filtered = []
         for result in results:
             parsed = release_parser.parse(result.original_title or result.title)
-            if parsed.is_batch:
+            if parsed.is_batch or (season > 0 and parsed.is_fractional_episode):
+                continue
+            if season > 0 and titles and names_extra(parsed, titles):
                 continue
             if not parsed.season_numbers:
                 filtered.append(result)

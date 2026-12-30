@@ -504,6 +504,23 @@ class NyaaClient:
             )
         return " ".join(part for part in parts if part)
 
+    def build_entry_query(self, titles: List[str], episode: int) -> str:
+        """Search a named season or cour by its own episode number."""
+        # Nyaa matches punctuation literally inside quoted phrases. Metadata
+        # often uses a colon where release groups use a spaced dash.
+        variants = list(
+            dict.fromkeys(
+                title.replace(": ", separator)
+                for separator in (": ", " - ", " ")
+                for title in titles
+            )
+        )
+        return self.build_combined_query(
+            variants,
+            episodes=[episode],
+            keywords=[f"- {episode:02d}", f"S01E{episode:02d}"],
+        )
+
     def build_episode_query(
         self,
         titles: List[str],
@@ -548,6 +565,74 @@ class NyaaClient:
         return (
             f"{self._quoted_group(title_terms)} {self._quoted_group(phrases)} "
             + (f"({unquoted})" if "|" in unquoted else unquoted)
+        )
+
+    def build_season_query(
+        self,
+        titles: List[str],
+        season: int,
+        episodes: List[int],
+        plain_numbers: List[int],
+        max_titles: int = 12,
+    ) -> str:
+        """Build one query for several episodes of a season.
+
+        Args:
+            titles: Title variants, most reliable first
+            season: Season number
+            episodes: Episode numbers to search with a season marker
+            plain_numbers: Absolute or cour numbers to search without one
+            max_titles: Most title phrases to include
+
+        Returns:
+            Query string, or an empty string without titles or numbers
+        """
+        # Nyaa rejected full episode-style expansions with HTTP 400. Preserve
+        # every requested number before adding less common spelling variants.
+        variants = list(
+            dict.fromkeys(
+                title.replace(": ", separator).strip()[:96]
+                for separator in (": ", " - ", " ")
+                for title in titles
+                if title.strip()
+            )
+        )[:max_titles]
+        phrases = [f"S{season:02d}E{n:02d}" for n in episodes]
+        phrases.extend(f"- {n:02d}" for n in plain_numbers)
+        if not variants or not phrases:
+            return ""
+
+        numbers = "|".join(str(n) for n in dict.fromkeys(episodes + plain_numbers))
+        suffix = f"({numbers})" if "|" in numbers else numbers
+
+        def build() -> str:
+            return (
+                f"{self._quoted_group(variants)} {self._quoted_group(phrases)} {suffix}"
+            )
+
+        while len(variants) > 2 and len(build()) > 460:
+            variants.pop()
+        query = build()
+        for extras in (
+            [f"S{season} - {n:02d}" for n in episodes],
+            [f"S01E{n:02d}" for n in plain_numbers],
+            [f"S{season:02d} - {n:02d}" for n in episodes],
+        ):
+            phrases.extend(extras)
+            expanded = build()
+            if len(expanded) > 460:
+                break
+            query = expanded
+        return query
+
+    def build_first_season_retry(self, title: str, numbers: List[int]) -> str:
+        """Join the title to each bare number so sequels cannot fill the page."""
+        phrases = [f"{title} - {number:02d}" for number in numbers]
+        terms = "|".join(str(number) for number in numbers)
+        return (
+            self._quoted_group(phrases)
+            + " "
+            + (f"({terms})" if "|" in terms else terms)
         )
 
     def _ordinal(self, number: int) -> str:

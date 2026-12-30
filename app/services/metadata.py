@@ -2,10 +2,10 @@
 
 import logging
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import List, Optional
 
 from app.config import settings
-from app.models import SeriesMetadata
+from app.models import EpisodeInfo, SeriesMetadata
 from app.services.anime_db import SeriesMatch, anime_db
 from app.services.radarr import radarr_client
 from app.services.sonarr import sonarr_client
@@ -14,6 +14,9 @@ from app.services.tmdb import tmdb_client
 from app.services.tvmaze import tvmaze_client
 
 logger = logging.getLogger(__name__)
+
+# Higher episode numbers can continue through a TVDB season boundary.
+MAX_SEASONAL_EPISODE = 30
 
 
 @dataclass
@@ -34,11 +37,33 @@ class TvSearchContext:
     local_titles: list[str] = field(default_factory=list)
     # Titles for the whole series, only safe to search with a season number.
     series_titles: list[str] = field(default_factory=list)
+    # A season or cour can have its own release name and restart at episode 1.
+    entry_titles: list[str] = field(default_factory=list)
+    entry_episode: Optional[int] = None
+    absolute_is_series_wide: bool = False
+    # A first-season episode is searched by its season number, because Sonarr's
+    # absolute number differs and no scene number confirms it.
+    scene_number_override: bool = False
+    first_season_years: List[int] = field(default_factory=list)
 
     @property
     def confirmed_titles(self) -> list[str]:
         """Return search titles supplied by a manager or external provider."""
         return [t for t in self.search_titles if t not in self.local_titles]
+
+    @property
+    def known_titles(self) -> list[str]:
+        """Return every title that can name the requested series or entry."""
+        return list(
+            dict.fromkeys(
+                [
+                    self.returned_title,
+                    *self.search_titles,
+                    *self.series_titles,
+                    *self.entry_titles,
+                ]
+            )
+        )
 
 
 @dataclass
@@ -77,6 +102,42 @@ class MetadataResolver:
                     tvdb_id
                 )
 
+        return await self._tv_context(
+            tvdb_id, season, episode, episode_info, series_metadata, is_live_action
+        )
+
+    async def resolve_season(self, tvdb_id: int, season: int) -> List[TvSearchContext]:
+        """Build regular episode contexts from a single cached Sonarr snapshot."""
+        if season <= 0 or not sonarr_client.is_configured():
+            return []
+        episodes = await sonarr_client.get_season_episodes(tvdb_id, season)
+        contexts = []
+        for info in episodes:
+            context = await self._tv_context(
+                tvdb_id,
+                season,
+                info.episode_number,
+                info,
+                None,
+                False,
+                lookup_xem=False,
+            )
+            if context is not None:
+                contexts.append(context)
+        return sorted(contexts, key=lambda item: item.episode)
+
+    async def _tv_context(
+        self,
+        tvdb_id: int,
+        season: int,
+        episode: int,
+        episode_info: Optional[EpisodeInfo],
+        series_metadata: Optional[SeriesMetadata],
+        is_live_action: bool,
+        *,
+        lookup_xem: bool = True,
+    ) -> Optional[TvSearchContext]:
+        """Resolve one episode, avoiding remote lookups during a season search."""
         titles: list[str] = []
         if series_metadata:
             titles = self._prepend_unique(
@@ -105,20 +166,66 @@ class MetadataResolver:
             return None
 
         absolute_episode = None
+        scene_number_override = False
+        first_season_years = []
         counts_whole_series = is_live_action
         if not is_live_action:
-            if episode_info and episode_info.absolute_episode_number:
+            if season == 1 and not (local_match and local_match.entry_titles):
+                series_year = episode_info.series_year if episode_info else None
+                if not series_year and local_match:
+                    series_year = local_match.year
+                air_year = episode_info.air_year if episode_info else None
+                first_season_years = [y for y in (series_year, air_year) if y]
+            if season == 1 and episode_info:
+                absolute = episode_info.absolute_episode_number
+                scene = episode_info.scene_absolute_episode_number
+                if absolute:
+                    # The offset usually counts specials, which release groups
+                    # leave out. Use it only if the scene number agrees.
+                    scene_number_override = absolute not in (episode, scene)
+                else:
+                    # A separate cour may be scene season 2 with numbering reset
+                    # to 1. Never pair that number with the parent series title.
+                    scene_number_override = (
+                        scene == episode
+                        and episode_info.scene_season_number in (None, 1)
+                        and episode_info.scene_episode_number in (None, episode)
+                    )
+            if scene_number_override:
+                absolute_episode = episode
+                counts_whole_series = True
+            elif episode_info and episode_info.absolute_episode_number:
                 absolute_episode = episode_info.absolute_episode_number
                 counts_whole_series = True
             elif season == 0 and not titles and local_match:
                 absolute_episode = local_match.entry_episode
-            else:
+            elif lookup_xem:
                 absolute_episode = await self._absolute_episode(
                     tvdb_id, season, episode
                 )
+                if season == 1 and absolute_episode and absolute_episode < episode:
+                    # The number restarted in a later cour. Only the named entry
+                    # can use it; under the series title it is another episode.
+                    absolute_episode = None
+                    scene_number_override = True
             if absolute_episode is None and season == 1:
                 absolute_episode = episode
                 counts_whole_series = True
+            if absolute_episode == episode and episode > MAX_SEASONAL_EPISODE:
+                counts_whole_series = True
+
+        if (
+            not counts_whole_series
+            and season > 1
+            and absolute_episode
+            and absolute_episode <= episode
+            and local_match
+            and (local_match.entry_titles or local_match.season_aliases)
+            and local_match.entry_episode is None
+        ):
+            # A stale or ambiguous mapping cannot confirm TheXEM's restarted
+            # number. Explicit season markers still identify the episode.
+            absolute_episode = None
 
         if not is_live_action and absolute_episode is None and season != 0:
             logger.info(
@@ -169,6 +276,11 @@ class MetadataResolver:
             ),
             local_titles=[t for t in titles if t not in confirmed_titles],
             series_titles=local_match.series_titles if local_match else [],
+            entry_titles=local_match.entry_titles if local_match else [],
+            entry_episode=local_match.entry_episode if local_match else None,
+            absolute_is_series_wide=counts_whole_series,
+            scene_number_override=scene_number_override,
+            first_season_years=first_season_years,
         )
 
     def _local_tv_titles(

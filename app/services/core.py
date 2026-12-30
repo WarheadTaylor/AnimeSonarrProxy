@@ -2,19 +2,30 @@
 
 import logging
 import re
+from dataclasses import replace
 from typing import Optional, Union
 
 from app.config import settings
 from app.models import SearchResult
+from app.services.anime_db import anime_db
 from app.services.metadata import (
     MovieSearchContext,
     TvSearchContext,
     metadata_resolver,
 )
-from app.services.nyaa import TORZNAB_CATEGORY_LIVE_ACTION_ENGLISH, nyaa_client
+from app.services.nyaa import (
+    TORZNAB_CATEGORY_ANIME,
+    TORZNAB_CATEGORY_LIVE_ACTION_ENGLISH,
+    nyaa_client,
+)
 from app.services.release_matcher import release_matcher
 from app.services.release_parser import release_parser
-from app.services.strict_matching import names_exact_series
+from app.services.strict_matching import (
+    conflicts_with_first_season,
+    names_exact_series,
+    names_extra,
+    names_later_sequel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,41 +66,55 @@ class CoreSearchService:
         if context is None:
             return [], {}
 
-        if context.is_special:
-            results = await self._search_titles(
-                context,
-                episodes=(
-                    [context.absolute_episode] if context.absolute_episode else None
-                ),
-                keywords=self._special_keywords(context.episode_title),
-                limit=limit,
-                categories=categories,
+        anime_episode = not context.is_special and not context.is_live_action
+        if (
+            anime_episode
+            and not context.absolute_is_series_wide
+            and season > 1
+            and context.absolute_episode
+            and context.absolute_episode <= episode
+        ):
+            # TheXEM can restart at 1. Only search this number under a mapped
+            # entry name below, never as an absolute under the whole series.
+            context = replace(context, absolute_episode=None)
+
+        absolute = context.absolute_episode
+        results = []
+        if anime_episode:
+            results = await self._search_episode(context, limit, categories)
+        if not anime_episode or absolute:
+            results.extend(
+                await self._search_titles(
+                    context,
+                    episodes=[absolute] if absolute else None,
+                    keywords=(
+                        self._special_keywords(context.episode_title)
+                        if context.is_special
+                        else None
+                    ),
+                    limit=limit,
+                    categories=categories,
+                )
             )
-        else:
-            results = []
-            if not context.is_live_action:
-                results.extend(
-                    await self._search_episode(context, limit, categories)
-                )
-            if context.is_live_action or context.absolute_episode:
-                results.extend(
-                    await self._search_titles(
-                        context,
-                        episodes=(
-                            [context.absolute_episode]
-                            if context.absolute_episode
-                            else None
-                        ),
-                        limit=limit,
-                        categories=categories,
-                    )
-                )
 
         matched = [
             normalized
             for result in results
             if (normalized := release_matcher.match_tv(result, context)) is not None
         ]
+        if anime_episode and context.entry_titles and context.entry_episode:
+            query = nyaa_client.build_entry_query(
+                context.entry_titles, context.entry_episode
+            )
+            releases = await nyaa_client.search(
+                query, limit=limit, categories=categories
+            )
+            matched.extend(
+                normalized
+                for result in releases
+                if (normalized := release_matcher.match_tv_entry(result, context))
+                is not None
+            )
         return self._rank(matched, limit), {
             "tvdb_id": tvdb_id,
             "season": season,
@@ -169,7 +194,12 @@ class CoreSearchService:
         """Reject releases that parse as episodes, seasons, or multi-title packs."""
         title = result.original_title or result.title
         parsed = release_parser.parse(title)
-        if parsed.is_batch or parsed.season_numbers or parsed.episode_numbers:
+        if (
+            parsed.is_batch
+            or (parsed.is_fractional_episode and not parsed.has_movie_version)
+            or parsed.season_numbers
+            or parsed.episode_numbers
+        ):
             return False
         return SERIES_OR_PACK_PATTERN.search(title) is None
 
@@ -181,11 +211,6 @@ class CoreSearchService:
     ) -> list[SearchResult]:
         """Search the numbering styles release groups use for one episode."""
         absolute_episode = context.absolute_episode
-        if absolute_episode and context.season > 1:
-            # TheXEM's number can restart each season. It would then find an
-            # episode of season 1.
-            if absolute_episode <= context.episode:
-                absolute_episode = None
         titles = list(dict.fromkeys(context.search_titles + context.series_titles))
         query = nyaa_client.build_episode_query(
             titles, context.season, context.episode, absolute_episode
@@ -243,16 +268,51 @@ class CoreSearchService:
         """Run a guarded generic Nyaa search for indexer tests and manual searches."""
         results = await nyaa_client.search(query, limit=limit, categories=categories)
         absolute_episode = self._trailing_episode(query)
+        anime_only = categories == [TORZNAB_CATEGORY_ANIME]
         if season is None or episode is None:
+            # Sonarr also sends t=search with a title and absolute number.
+            # Leave manual keywords, movie searches and indexer tests alone.
+            if (
+                anime_only
+                and absolute_episode
+                and re.search(r"\S\s+\d{2,5}\s*$", query)
+            ):
+                title = query.rsplit(None, 1)[0]
+                results = [
+                    result
+                    for result in results
+                    if not names_extra(
+                        parsed := release_parser.parse(
+                            result.original_title or result.title
+                        ),
+                        [title],
+                    )
+                    and release_matcher.matches_fallback_title(parsed, title)
+                ]
             return self._rank(results, limit)
         if self._is_live_action_search(categories):
             return self._rank(
                 self._filter_live_action_episode_mismatches(results, season, episode),
                 limit,
             )
+        titles: list[str] = []
+        if season == 1 and absolute_episode and absolute_episode != episode:
+            # A title-only fallback cannot establish an offset caused by specials.
+            # Never relabel a different episode as the requested first-season one.
+            titles.append(query)
+            query = re.sub(r"\s+\d{1,5}\s*$", "", query).strip()
+            absolute_episode = None
         if absolute_episode is None:
+            if anime_only and query and season > 0:
+                # A title-only RSS page can be filled entirely by newer episodes.
+                # Keep the first page for shows that use absolute numbering.
+                results = results + await nyaa_client.search(
+                    f"{query} {episode:02d}", limit=limit, categories=categories
+                )
             return self._rank(
-                self._filter_known_seasonal_mismatches(results, season, episode),
+                self._filter_known_seasonal_mismatches(
+                    results, query, season, episode, [query, *titles]
+                ),
                 limit,
             )
 
@@ -260,6 +320,7 @@ class CoreSearchService:
         if not series_title:
             return self._rank(results, limit)
 
+        first_year = anime_db.first_season_year(series_title) if season == 1 else None
         context = TvSearchContext(
             tvdb_id=0,
             season=season,
@@ -268,6 +329,7 @@ class CoreSearchService:
             episode_title=None,
             search_titles=[series_title],
             returned_title=series_title,
+            first_season_years=[first_year] if first_year else [],
         )
         matched = [
             normalized
@@ -277,22 +339,49 @@ class CoreSearchService:
         return self._rank(matched, limit)
 
     def _filter_known_seasonal_mismatches(
-        self, results: list[SearchResult], season: int, episode: int
+        self,
+        results: list[SearchResult],
+        query: str,
+        season: int,
+        episode: int,
+        titles: list[str],
     ) -> list[SearchResult]:
-        """Drop generic results that explicitly disagree with the requested S/E."""
+        """Drop generic results that explicitly disagree with the requested S/E.
+
+        The titles also hold the full query, whose last number can be a name.
+        """
         filtered = []
+        first_year = anime_db.first_season_year(query) if season == 1 else None
         for result in results:
             parsed = release_parser.parse(result.original_title or result.title)
-            if parsed.is_batch:
+            if season > 0 and (
+                names_extra(parsed, titles)
+                or names_later_sequel(parsed, titles, season)
+            ):
                 continue
-            if not parsed.season_numbers:
+            if first_year and conflicts_with_first_season(parsed, [first_year], titles):
+                continue
+            if (
+                parsed.is_batch
+                or (season > 0 and parsed.is_fractional_episode)
+                or (season > 0 and not parsed.episode_numbers)
+            ):
+                continue
+            if parsed.season_numbers and season not in parsed.season_numbers:
+                continue
+            different_number = (
+                bool(parsed.episode_numbers) and episode not in parsed.episode_numbers
+            )
+            if different_number and (
+                season == 1
+                or parsed.season_numbers
+                or (season > 0 and max(parsed.episode_numbers) < episode)
+            ):
+                continue
+            if release_matcher.matches_fallback_title(
+                parsed, query, unknown_absolute=season > 0 and different_number
+            ):
                 filtered.append(result)
-                continue
-            if season not in parsed.season_numbers:
-                continue
-            if parsed.episode_numbers and episode not in parsed.episode_numbers:
-                continue
-            filtered.append(result)
         return filtered
 
     def _filter_live_action_episode_mismatches(
@@ -302,7 +391,7 @@ class CoreSearchService:
         filtered = []
         for result in results:
             parsed = release_parser.parse(result.original_title or result.title)
-            if parsed.is_batch:
+            if parsed.is_batch or (season > 0 and parsed.is_fractional_episode):
                 continue
             if parsed.season_numbers:
                 if season not in parsed.season_numbers:
@@ -335,7 +424,8 @@ class CoreSearchService:
         if not match:
             return None
         episode = int(match.group(1))
-        return episode if episode > 0 else None
+        # "Maou 2099" ends in its name, not in an episode number.
+        return None if episode <= 0 or 1900 <= episode <= 2099 else episode
 
     def _special_keywords(self, episode_title: Optional[str]) -> list[str]:
         keywords = ["OVA", "OAD", "Special"]

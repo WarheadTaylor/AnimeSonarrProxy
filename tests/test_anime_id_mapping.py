@@ -451,6 +451,48 @@ async def test_restarted_numbers_do_not_use_the_series_title(
     assert await resolver.resolve_tv(SHOW, 9, 1) is None
 
 
+async def test_stale_entry_still_allows_explicit_season_search(
+    monkeypatch: pytest.MonkeyPatch, resolver: MetadataResolver
+) -> None:
+    """A restarted number beyond the stored episode count is unsafe on its own."""
+    monkeypatch.setattr(metadata_module, "thexem_client", FakeXem(13))
+    context = await resolver.resolve_tv(SHOW, 2, 13)
+    assert context is not None and "Attack on Titan" in context.search_titles
+    assert context.absolute_episode is None and context.entry_episode is None
+    sequel = await resolver.resolve_tv(SEQUEL_PUNCTUATION, 2, 13)
+    assert sequel is not None and sequel.absolute_episode is None
+    assert "Nisekoi" in sequel.search_titles
+
+
+@pytest.mark.parametrize("use_sonarr", [True, False])
+async def test_long_runner_preserves_equal_season_and_absolute_numbers(
+    monkeypatch: pytest.MonkeyPatch, resolver: MetadataResolver, use_sonarr: bool
+) -> None:
+    """A high continuous number can be used in both numbering schemes."""
+    if use_sonarr:
+        monkeypatch.setattr(
+            metadata_module, "sonarr_client", FakeSonarr("One Piece", 1156)
+        )
+    else:
+        monkeypatch.setattr(metadata_module, "thexem_client", FakeXem(1156))
+    context = await resolver.resolve_tv(LONG_RUNNER, 22, 1156)
+    assert context is not None and context.absolute_is_series_wide
+    assert context.absolute_episode == 1156 and "One Piece" in context.search_titles
+
+
+async def test_overlapping_series_entries_do_not_prove_a_restart(
+    downloads: FakeDownloads,
+) -> None:
+    """Two main entries covering the same episode cannot identify one cour."""
+    downloads.bodies[settings.ANIME_ID_MAPPING_URL] = json.dumps(
+        [*MAPPINGS, mapping(77, "TV", tvdb=(SHOW, 2, 0))]
+    ).encode()
+    database = AnimeDatabase()
+    await database.initialize()
+    match = database.get_series(SHOW, 2, 1)
+    assert match is not None and match.entry_episode is None
+
+
 async def test_continuing_numbers_use_the_series_title(
     monkeypatch: pytest.MonkeyPatch, resolver: MetadataResolver
 ) -> None:

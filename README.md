@@ -46,6 +46,36 @@ For anime episodes, `/api` searches Nyaa for the season and episode (`S02E01`,
 releases found by this search must be named exactly like the series, because arc
 seasons often restart their episode numbers.
 
+When a season or cour has a distinct title in the local mapping, the proxy also
+searches for that title with the episode number counted within the entry. For
+example, Monogatari S06E08 can appear as
+`Monogatari Series - Off & Monster Season - 08`. The release must name the mapped
+entry to use that number. The RSS response keeps Sonarr's season and episode.
+
+If Sonarr counts specials in its absolute order, a first-season episode can have
+two numbers. For example, One-Punch Man S01E05 has absolute number 7 and scene
+number 5. The proxy searches for 5 and returns `S01E05` without the conflicting
+absolute number. It uses a different absolute number in season 1 only when
+Sonarr's scene absolute number is the same. A number that restarts in a later
+cour needs a distinct entry name.
+
+Regular episode searches exclude releases labeled OVA, OAD or special, numbered
+sequels such as `One Punch Man 3 - 05`, and, in season 1, releases with another
+year. Words and years in the requested title, such as `Special A` or
+`Maou 2099`, do not count.
+
+For regular anime season searches, the proxy uses Sonarr's cached episode list
+and groups episode numbers into at most eight Nyaa queries. It returns individual
+episodes, skips packs and ambiguous matches, and puts the best result for each
+episode ahead of alternatives. The search targets up to the last 78 episodes of
+a long season. Without a Sonarr episode list, it queries episodes 1–26 and
+requires a season marker for TVDB requests. A title-only first-season search
+can also return plain episode numbers with the source titles unchanged.
+
+For anime episode searches without a TVDB ID, the proxy checks the requested
+title against the release name and rejects conflicting season markers. It leaves
+the source title intact when the absolute number is unknown.
+
 The returned RSS title is intentionally not always the original Nyaa title. The
 proxy preserves the original Nyaa title internally and returns a normalized title
 that Sonarr or Radarr can parse more reliably.
@@ -65,6 +95,9 @@ Torznab endpoints are served from `GET /api`.
 | --- | --- |
 | `t=caps` | Torznab capabilities. |
 | `t=tvsearch&tvdbid=&season=&ep=` | Sonarr episode search. |
+| `t=tvsearch&tvdbid=&season=&cat=5070` | Anime season search by TVDB ID, without `ep`. |
+| `t=tvsearch&q=&season=&cat=5070` | Anime season search by title, without `ep`. |
+| `t=tvsearch&tvdbid=&q=&cat=5070` | Anime episode search by number in `q`: the scene absolute number, or the absolute number if there is none. Returns nothing if several episodes have the number. Requires Sonarr integration. |
 | `t=movie&tmdbid=` | Radarr movie search by TMDB ID. |
 | `t=movie&imdbid=` | Radarr movie search by IMDb ID. |
 | `t=movie&q=&year=` | Radarr/manual movie title fallback. |
@@ -109,7 +142,8 @@ files it still starts, but it needs Sonarr or Radarr to resolve anime IDs.
 Titles from Sonarr and Radarr come first, and Nyaa searches run them separately from
 local titles. Without Sonarr, some requests remain unresolved:
 
-- Episodes after season 1 need an episode number from TheXEM.
+- Without a number from TheXEM, later seasons rely on explicit season markers
+  or a named entry with a mapped episode number.
 - Specials need exactly one anime entry for the requested episode.
 
 Fribb/anime-lists uses the

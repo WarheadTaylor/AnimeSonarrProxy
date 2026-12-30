@@ -192,18 +192,35 @@ class SonarrClient:
         episodes = await self._load_episodes(series["id"], newer_than)
         return None if episodes is None else (series, episodes)
 
+    async def get_season_episodes(self, tvdb_id: int, season: int) -> List[EpisodeInfo]:
+        """Read one season from the cached Sonarr series and episode list."""
+        loaded = await self._load_series_and_episodes(tvdb_id)
+        if loaded is None:
+            return []
+        series, episodes = loaded
+        return [
+            EpisodeInfo.from_sonarr_response(item, series)
+            for item in episodes
+            if item.get("seasonNumber") == season
+            and (item.get("episodeNumber") or 0) > 0
+        ]
+
     async def get_episode_by_absolute_number(
         self, tvdb_id: int, absolute_ep: int
     ) -> Optional[EpisodeInfo]:
         """
-        Find episode information by TVDB ID and absolute episode number.
+        Find episode information by the number in Sonarr's anime ID search.
+
+        Sonarr sends the scene absolute number, or the absolute number when the
+        episode has no scene number. Scene numbers can restart each season.
 
         Args:
             tvdb_id: TVDB series ID
-            absolute_ep: Absolute episode number
+            absolute_ep: Number sent by Sonarr
 
         Returns:
-            EpisodeInfo with season/episode details, or None if not found
+            EpisodeInfo with season/episode details, or None if no episode or more
+            than one episode has this number
         """
         if not self.is_configured():
             logger.debug("Sonarr not configured, skipping episode lookup")
@@ -225,17 +242,30 @@ class SonarrClient:
             logger.debug(f"No episodes found for series ID {series_id}")
             return None
 
-        # Find episode by absolute number
-        for episode in episodes:
-            ep_absolute = episode.get("absoluteEpisodeNumber")
-            if ep_absolute == absolute_ep:
-                episode_info = EpisodeInfo.from_sonarr_response(episode, series)
-                logger.info(
-                    f"Found episode in Sonarr: TVDB {tvdb_id} abs {absolute_ep} -> "
-                    f"S{episode_info.season_number:02d}E{episode_info.episode_number:02d} "
-                    f"(special={episode_info.is_special})"
-                )
-                return episode_info
+        matches = [
+            info
+            for episode in episodes
+            if (
+                info := EpisodeInfo.from_sonarr_response(episode, series)
+            ).search_number
+            == absolute_ep
+        ]
+        if len(matches) == 1:
+            episode_info = matches[0]
+            logger.info(
+                f"Found episode in Sonarr: TVDB {tvdb_id} abs {absolute_ep} -> "
+                f"S{episode_info.season_number:02d}E{episode_info.episode_number:02d} "
+                f"(special={episode_info.is_special})"
+            )
+            return episode_info
+        if matches:
+            names = ", ".join(
+                f"S{m.season_number:02d}E{m.episode_number:02d}" for m in matches
+            )
+            logger.info(
+                f"Number {absolute_ep} is ambiguous for TVDB {tvdb_id}: {names}"
+            )
+            return None
 
         # If no absolute match, try matching by episode number for non-anime series
         # Some series might not have absolute numbering

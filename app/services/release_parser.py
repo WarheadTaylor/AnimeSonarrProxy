@@ -13,6 +13,44 @@ logger = logging.getLogger(__name__)
 EPISODE_RANGE = re.compile(r"(?<![\d.])\d{1,4}\s*~\s*\d{1,4}(?![\d.])")
 # Picture sizes such as 1920x1080 look like years.
 PICTURE_SIZE = re.compile(r"(?<!\d)\d{3,4}\s*[x×]\s*\d{3,4}(?!\d)", re.IGNORECASE)
+# A recap such as "Final Season - 06.5" can parse as episode 5.
+FRACTIONAL_EPISODE = re.compile(
+    r"(?:\s-\s*|\bS\d{1,2}E)\d{1,4}\.\d{1,2}(?:v\d+)?\b", re.IGNORECASE
+)
+# A movie such as "Evangelion - 2.22" or "Evangelion - 3.0+1.0".
+DASHED_DECIMAL = re.compile(
+    r"\s-\s*(\d{1,4}\.\d{1,2}(?:\s*\+\s*\d{1,4}\.\d{1,2})*)(?![\w+]|\.\d)"
+)
+# The same decimal without a dash, as in "Evangelion 1.11 You Are (Not) Alone".
+UNDASHED_DECIMAL = re.compile(
+    r"(?<=[^\W_])[\s._:]+"
+    r"(\d{1,4}\.\d{1,2}(?:\s*\+\s*\d{1,4}\.\d{1,2})*)(?![\w+]|\.\d{1,2}(?!\d))"
+)
+# Movie versions are 1.0, 1.01 or 1.11. Recaps are 5.5 or 05.5.
+MOVIE_VERSION = re.compile(r"([1-9])\.(?:0|0\d|\1\1)")
+
+# Home releases use 1.01 or 1.11, unlike audio channels such as 2.0.
+HOME_VERSION = re.compile(r"(?<![\w.+])([1-9])\.(?:0[1-9]|\1\1)(?![\w+]|\.\d)")
+SEASON_EPISODE = re.compile(
+    r"(?<![A-Za-z0-9])S(\d{1,2})[\s._]*E(\d{1,5})(?:v\d+)?(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
+# "S01E01E02", "S01E01-E02", "S01E01 S01E02", "S01E01-02" or "S01E01 & 02".
+MULTI_EPISODE = re.compile(
+    r"(?<![A-Za-z0-9])S\d{1,2}[\s._]*E0*([1-9]\d*|0)(?!\d)(?:v\d+)?"
+    r"(?:[\s._]*[-+&,~/]?[\s._]*(?:S\d{1,2}[\s._]*)?EP?(?=\d)"
+    r"|(?:-|\s*[+&~]\s*)(?=\d\d))"
+    r"(?!0*\1(?!\d))\d{1,5}(?:v\d+)?(?![A-DF-Z\d]|E(?!\d)|\.\d{1,2}(?!\d))",
+    re.IGNORECASE,
+)
+# An absolute number next to the marker: "S22E71 - 1156" or "- 1156 (S22E71)".
+ABSOLUTE_AFTER = re.compile(
+    r"\s+(?:-\s*)?0*(\d{2,5})(?:v\d+)?(?=\s*(?:$|[\[(-]|\d{3,4}[pi]\b|\.\w+$))",
+    re.IGNORECASE,
+)
+ABSOLUTE_BEFORE = re.compile(r"\s-\s*0*(\d{2,5})(?:v\d+)?\s*[\[(-]?\s*$", re.IGNORECASE)
+# Smaller numbers can be seasonal, so they cannot override an SxxEyy marker.
+MIN_LONG_ABSOLUTE = 31
 
 
 @dataclass
@@ -33,12 +71,39 @@ class ParsedRelease:
     parser_confidence: float = 0.0
 
     @property
+    def is_fractional_episode(self) -> bool:
+        """Whether this release explicitly names a fractional episode."""
+        return FRACTIONAL_EPISODE.search(self.original_title) is not None
+
+    @property
+    def dashed_decimal(self) -> Optional[str]:
+        """Return the only decimal after a dash, or None if a season is named."""
+        if self.season_numbers or re.search(
+            r"\bseason\b", self.original_title, re.IGNORECASE
+        ):
+            return None
+        if len(FRACTIONAL_EPISODE.findall(self.original_title)) != 1:
+            return None
+        match = DASHED_DECIMAL.search(self.original_title)
+        return re.sub(r"\s", "", match.group(1)) if match else None
+
+    @property
+    def has_movie_version(self) -> bool:
+        """Whether the decimal after a dash looks like a movie version."""
+        decimal = self.dashed_decimal
+        return bool(decimal) and all(
+            MOVIE_VERSION.fullmatch(part) for part in decimal.split("+")
+        )
+
+    @property
     def is_batch(self) -> bool:
         """Whether the parsed title appears to be a batch or episode range."""
         lowered = self.original_title.lower()
         if any(term in lowered for term in ("batch", "complete", "season pack")):
             return True
         if EPISODE_RANGE.search(lowered):
+            return True
+        if MULTI_EPISODE.search(self.original_title):
             return True
         return bool(self.episode_ranges)
 
@@ -70,7 +135,17 @@ class ReleaseParser:
             if release.year and str(release.year) not in PICTURE_SIZE.sub(" ", title):
                 release.year = None
 
-        if not release.season_numbers:
+        # In "Final Season - 08", aniparse treats 08 as both season and
+        # episode. Keep any actual season marker elsewhere in the name.
+        if not release.season_numbers or (
+            release.series_title
+            and "season" in title.casefold()
+            and re.search(
+                rf"{re.escape(release.series_title)}\s+Season\s+-\s*\d",
+                title,
+                re.IGNORECASE,
+            )
+        ):
             release.season_numbers = self._season_numbers_from_text(title)
 
         release.resolution = self._resolution(parsed.get("video_resolution"))
@@ -84,6 +159,9 @@ class ReleaseParser:
             release.episode_numbers = self._episode_numbers_from_text(
                 title, release.year
             )
+        release.episode_numbers = self._explicit_episode_numbers(
+            title, release.episode_numbers
+        )
         if release.release_group is None:
             release.release_group = self._leading_group(title)
 
@@ -139,6 +217,28 @@ class ReleaseParser:
             elif isinstance(item, int):
                 numbers.append(item)
         return sorted(dict.fromkeys(numbers))
+
+    def _explicit_episode_numbers(self, title: str, numbers: list[int]) -> list[int]:
+        """Drop numbers that contradict the only SxxEyy marker in a title.
+
+        aniparse also reads "DDP2 0" and "2nd Season" as episodes. A long absolute
+        number next to the marker is kept.
+        """
+        markers = list(SEASON_EPISODE.finditer(title))
+        if len({(int(m.group(1)), int(m.group(2))) for m in markers}) != 1:
+            return numbers
+        if MULTI_EPISODE.search(title):
+            return numbers
+        explicit = {int(markers[0].group(2))}
+        for marker in markers:
+            for match in (
+                ABSOLUTE_AFTER.match(title, marker.end()),
+                ABSOLUTE_BEFORE.search(title[: marker.start()]),
+            ):
+                number = int(match.group(1)) if match else 0
+                if number >= MIN_LONG_ABSOLUTE and number in numbers:
+                    explicit.add(number)
+        return sorted(explicit)
 
     def _episode_ranges(self, value: Any) -> list[tuple[int, int]]:
         ranges: list[tuple[int, int]] = []
@@ -270,7 +370,8 @@ class ReleaseParser:
             r"\bEP\s*\d{1,5}(?:v\d+)?\b",
             r"\s-\s0*\d{1,5}(?:v\d+)?\b",
             r"\((?:19|20)\d{2}\)(?=\s|\[|$)",
-            r"\b(?!19\d{2}\b|20\d{2}\b)0*\d{1,5}(?:v\d+)?\b",
+            r"\b(?!19\d{2}\b|20\d{2}\b)0*\d{1,5}"
+            r"(?:\.\d{1,2}(?:\+\d\.\d{1,2})?(?!\w)|(?:v\d+)?\b)",
             r"\)(?=\s|\[|$)",
         ]
         for marker in markers:
