@@ -223,6 +223,11 @@ class AnimeDatabase:
         self._by_tvdb: Dict[int, List[AnimeEntry]] = {}
         self._by_tmdb_movie: Dict[int, List[AnimeEntry]] = {}
         self._by_imdb: Dict[str, List[AnimeEntry]] = {}
+        self._first_years: Dict[str, Optional[int]] = {}
+
+    def first_season_year(self, title: str) -> Optional[int]:
+        """Return a year only if first-season entries agree on this exact title."""
+        return self._first_years.get(_title_key(title))
 
     async def initialize(self) -> None:
         """Refresh missing or old files, then build the lookup indexes.
@@ -268,11 +273,26 @@ class AnimeDatabase:
         if entry and entry is not series:
             # Sequels such as "Nisekoi:" can differ only in punctuation. Those
             # titles cannot tell the season apart from the series.
-            known = {_title_key(title) for title in match.series_titles}
+            known = {
+                _title_key(title)
+                for other in regular
+                if other is not entry
+                for title in other.names
+            }
             match.entry_titles = [
                 title for title in entry.names if _title_key(title) not in known
             ]
-            match.entry_episode = episode - entry.offset
+            # A stale entry can still supply titles, but cannot prove a number
+            # outside its run or in an unspecified TVDB season.
+            ambiguous = any(
+                other is not entry
+                and other.season == season
+                and other.is_series
+                and other.covers(episode)
+                for other in regular
+            )
+            if entry.season == season and entry.covers(episode) and not ambiguous:
+                match.entry_episode = episode - entry.offset
             if entry.season and entry.season > 1 and not entry.offset:
                 match.season_aliases = [
                     f"{title} S{entry.season}" for title in match.series_titles
@@ -366,6 +386,7 @@ class AnimeDatabase:
     def _load(self) -> Optional[DataFile]:
         """Build the indexes, or return the stored file that could not be read."""
         self._by_tvdb, self._by_tmdb_movie, self._by_imdb = {}, {}, {}
+        self._first_years.clear()
         try:
             by_source_id = self._read_mappings(ID_MAPPINGS.path)
         except (OSError, ValueError) as exc:
@@ -478,6 +499,11 @@ class AnimeDatabase:
         for entry in entries:
             if entry.tvdb_id:
                 self._by_tvdb.setdefault(entry.tvdb_id, []).append(entry)
+                if entry.is_series and entry.season == 1 and not entry.offset:
+                    for name in entry.names:
+                        key = _title_key(name)
+                        if self._first_years.setdefault(key, entry.year) != entry.year:
+                            self._first_years[key] = None
             for movie_id in entry.movie_ids:
                 self._by_tmdb_movie.setdefault(movie_id, []).append(entry)
             if entry.kind == "MOVIE" or entry.movie_ids:

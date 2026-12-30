@@ -7,30 +7,36 @@ from typing import Dict, Optional
 
 from app.config import settings
 from app.models import SearchResult
-from app.services.metadata import MovieSearchContext, TvSearchContext
-from app.services.release_parser import ParsedRelease, release_parser
-from app.services.strict_matching import title_rejection, tv_rejections
+from app.services.metadata import (
+    MAX_SEASONAL_EPISODE,
+    MovieSearchContext,
+    TvSearchContext,
+)
+from app.services.release_parser import (
+    DASHED_DECIMAL,
+    HOME_VERSION,
+    UNDASHED_DECIMAL,
+    ParsedRelease,
+    release_parser,
+)
+from app.services.strict_matching import (
+    ROMAN_NUMERALS,
+    conflicts_with_first_season,
+    has_exact_title,
+    names_exact_entry,
+    names_exact_series,
+    names_extra,
+    names_fallback_series,
+    names_later_sequel,
+    title_rejection,
+    tv_rejections,
+)
 
 logger = logging.getLogger(__name__)
 
 # Stands in for a requested title while the rest of a release name is parsed.
 TITLE_PLACEHOLDER = "Requestedtitle"
 
-ROMAN_NUMERALS = {
-    "i": 1,
-    "ii": 2,
-    "iii": 3,
-    "iv": 4,
-    "v": 5,
-    "vi": 6,
-    "vii": 7,
-    "viii": 8,
-    "ix": 9,
-    "x": 10,
-    "xi": 11,
-    "xii": 12,
-    "xiii": 13,
-}
 PART_WORDS = {"movie", "film", "part", "chapter", "gekijouban"}
 
 # Packs name each movie, so a title number in one does not make it that movie.
@@ -47,7 +53,7 @@ class ReleaseMatcher:
     ) -> Optional[SearchResult]:
         """Return a normalized TV result when the release title confidently matches."""
         parsed = release_parser.parse(result.original_title or result.title)
-        if parsed.is_batch:
+        if parsed.is_batch or (not context.is_special and parsed.is_fractional_episode):
             return None
         matched_title = self._matched_title(parsed, context.search_titles)
         if not matched_title:
@@ -70,6 +76,34 @@ class ReleaseMatcher:
         ):
             return None
 
+        return self._normalized_tv_result(result, parsed, context, matched_title)
+
+    def match_tv_entry(
+        self, result: SearchResult, context: TvSearchContext
+    ) -> Optional[SearchResult]:
+        """Match a release by its mapped entry, retaining Sonarr's numbering."""
+        parsed = release_parser.parse(result.original_title or result.title)
+        if (
+            parsed.is_batch
+            or parsed.is_fractional_episode
+            or not context.entry_episode
+            or names_extra(parsed, context.known_titles)
+            or not names_exact_entry(
+                parsed, context.entry_titles, context.entry_episode
+            )
+        ):
+            return None
+        return self._normalized_tv_result(
+            result, parsed, context, context.returned_title
+        )
+
+    def _normalized_tv_result(
+        self,
+        result: SearchResult,
+        parsed: ParsedRelease,
+        context: TvSearchContext,
+        matched_title: str,
+    ) -> SearchResult:
         return result.model_copy(
             update={
                 "title": self._tv_title(parsed, context, matched_title),
@@ -77,13 +111,22 @@ class ReleaseMatcher:
             }
         )
 
+    def matches_fallback_title(
+        self, parsed: ParsedRelease, title: str, *, unknown_absolute: bool = False
+    ) -> bool:
+        """Apply the configured title rule to a raw Sonarr fallback result."""
+        reason = title_rejection(parsed, [title])
+        if unknown_absolute and not names_fallback_series(parsed, title):
+            reason = "unknown absolute number under a different series name"
+        return not self._strictly_rejected({"title": reason}, parsed, title)
+
     def match_tv_absolute(
         self, result: SearchResult, series_title: str, absolute_episode: int
     ) -> Optional[SearchResult]:
         """Return a normalized TV result matched on absolute numbering alone."""
         parsed = release_parser.parse(result.original_title or result.title)
         # Seasonal episode numbers need a mapping supplied through match_tv.
-        if parsed.is_batch or parsed.season_numbers:
+        if parsed.is_batch or parsed.is_fractional_episode or parsed.season_numbers:
             return None
         if not self._matched_title(parsed, [series_title]):
             return None
@@ -105,6 +148,20 @@ class ReleaseMatcher:
         parsed = release_parser.parse(result.original_title or result.title)
         if parsed.is_batch:
             return None
+        if len(set(HOME_VERSION.findall(parsed.original_title))) > 1:
+            # "Evangelion 1.11 & 2.22" is a pack.
+            return None
+        if not parsed.is_fractional_episode:
+            parsed = self._with_dashed_version(parsed, context)
+        if parsed.is_fractional_episode:
+            decimal = self._movie_decimal(parsed, context)
+            if decimal is None:
+                return None
+            # The rest of the matching reads the requested "Title 2.0", without
+            # the dash and the version number of the home release.
+            parsed = release_parser.parse(
+                DASHED_DECIMAL.sub(f" {decimal}", parsed.original_title, count=1)
+            )
         if not self._matched_title(parsed, context.search_titles):
             return None
         parsed = self._without_title_numbers(parsed, context)
@@ -125,6 +182,85 @@ class ReleaseMatcher:
                 "categories": [2000, 2060],
             }
         )
+
+    def _with_dashed_version(
+        self, parsed: ParsedRelease, context: MovieSearchContext
+    ) -> ParsedRelease:
+        """Rewrite "Title 1.11" as "Title - 1.11", so both follow the same rules.
+
+        Decimals that do not follow a title, such as "AAC 2.0", are left alone.
+        """
+        title = parsed.original_title
+        group = re.match(r"\s*\[[^\]]*\]\s*", title)
+        start = group.end() if group else 0
+        match = UNDASHED_DECIMAL.search(title, start)
+        if not match:
+            return parsed
+        name = title[start : match.start()]
+        dashed = release_parser.parse(
+            f"{title[: match.start()]} - {match.group(1)} "
+            f"{title[match.end() :].lstrip(' ._')}"
+        )
+        # "Evangelion" in "Evangelion: 1.0 You Are" and "Evangelion: You Are".
+        parts = [
+            re.split(r"(?<![\d.])\d+\.\d|:\s|\s-\s", requested, maxsplit=1)
+            for requested in context.search_titles
+        ]
+        if has_exact_title(name, [part[0] for part in parts if len(part) > 1]):
+            return dashed
+        if match.group(1).endswith(".5") and has_exact_title(
+            name, context.search_titles
+        ):
+            # "Show 05.5" is a recap.
+            return dashed
+        if not dashed.has_movie_version or self._matched_title(
+            parsed, context.search_titles
+        ):
+            return parsed
+        return dashed if self._movie_decimal(dashed, context) == "" else parsed
+
+    def _movie_decimal(
+        self, parsed: ParsedRelease, context: MovieSearchContext
+    ) -> Optional[str]:
+        """Return the title decimal that a decimal after a dash stands for.
+
+        The result is empty if the requested titles have no decimal, and None if
+        the release is not the requested movie.
+        """
+        decimal = parsed.dashed_decimal
+        if decimal is None:
+            return None
+        title_decimals = {
+            re.sub(r"\s", "", number)
+            for title in context.search_titles
+            for number in re.findall(
+                r"(?<![\d.])\d+\.\d+(?:\s*\+\s*\d+\.\d+)*(?![\d.])", title
+            )
+        }
+        if decimal in title_decimals:
+            return decimal
+        if not parsed.has_movie_version:
+            return None
+        if title_decimals:
+            # Home releases rename 2.0 to 2.22, but keep the whole numbers.
+            wanted = self._whole_numbers(decimal)
+            return next(
+                (n for n in sorted(title_decimals) if self._whole_numbers(n) == wanted),
+                None,
+            )
+        if context.year and parsed.year == context.year:
+            return ""
+        name = re.sub(r"^\s*\[[^\]]*\]", "", parsed.original_title)
+        before, after = DASHED_DECIMAL.sub("\0", name, count=1).split("\0")
+        subtitle = re.split(r"\[|\((?!not\))", after, flags=re.IGNORECASE)[0]
+        named = self._normalize_title(subtitle) and has_exact_title(
+            f"{before} {re.sub(r'[()]', ' ', subtitle)}", context.search_titles
+        )
+        return "" if named else None
+
+    def _whole_numbers(self, decimal: str) -> tuple[int, ...]:
+        """Return 3 and 1 for "3.0+1.0"."""
+        return tuple(int(part.split(".")[0]) for part in decimal.split("+"))
 
     def _without_title_numbers(
         self, parsed: ParsedRelease, context: MovieSearchContext
@@ -155,6 +291,11 @@ class ReleaseMatcher:
             and not MOVIE_PACK_PATTERN.search(remainder)
         ):
             episode_numbers = []
+        if re.search(
+            rf"{TITLE_PLACEHOLDER}\s+\d{{1,2}}(?:v\d+)?\s*(?:[\[(]|$)", remainder
+        ):
+            # aniparse misses the 05 in "Evangelion 1.0 You Are (Not) Alone 05".
+            episode_numbers = episode_numbers or reparsed.episode_numbers
 
         group = reparsed.release_group
         if not group or TITLE_PLACEHOLDER in group:
@@ -316,6 +457,25 @@ class ReleaseMatcher:
     def _matches_tv_episode(
         self, parsed: ParsedRelease, context: TvSearchContext
     ) -> bool:
+        titles = context.known_titles
+        if (
+            conflicts_with_first_season(parsed, context.first_season_years, titles)
+            or names_extra(parsed, titles)
+            or names_later_sequel(parsed, titles, context.season)
+        ):
+            return False
+        if context.scene_number_override:
+            # A high-ranked sequel can have the same bare episode number.
+            # Apply this guard to every query, including broad title fallbacks.
+            if parsed.season_numbers and parsed.season_numbers != [context.season]:
+                return False
+            if context.entry_episode not in (None, context.episode):
+                # The entry has its own numbers, which match_tv_entry checks.
+                titles = [t for t in titles if t not in context.entry_titles]
+            if not names_exact_series(parsed, titles, [context.episode]) and not any(
+                names_fallback_series(parsed, title) for title in titles
+            ):
+                return False
         seasonal_match = (
             context.season in parsed.season_numbers
             and context.episode in parsed.episode_numbers
@@ -325,6 +485,13 @@ class ReleaseMatcher:
             and context.absolute_episode in parsed.episode_numbers
         )
         if context.absolute_episode is None:
+            return seasonal_match
+        if (
+            context.season == 1
+            and 1 in parsed.season_numbers
+            and context.absolute_episode <= MAX_SEASONAL_EPISODE
+        ):
+            # S01E07 is episode 7, even if episode 5 has absolute number 7.
             return seasonal_match
         return absolute_match or seasonal_match
 
@@ -355,7 +522,11 @@ class ReleaseMatcher:
             display_title = f"{context.returned_title} | {matched_title}"
 
         parts = [display_title, episode_part]
-        if context.absolute_episode and not context.is_live_action:
+        if (
+            context.absolute_episode
+            and not context.is_live_action
+            and not context.scene_number_override
+        ):
             parts.append(str(context.absolute_episode))
         title = f"{group}{' - '.join(parts)}"
         metadata = self._metadata(parsed)

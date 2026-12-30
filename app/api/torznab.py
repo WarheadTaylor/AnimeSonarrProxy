@@ -8,6 +8,12 @@ from fastapi import APIRouter, HTTPException, Query, Response
 from app.config import settings
 from app.models import SearchResult
 from app.services.core import core_search_service
+from app.services.nyaa import (
+    TORZNAB_CATEGORY_ANIME,
+    TORZNAB_CATEGORY_LIVE_ACTION_ENGLISH,
+)
+from app.services.season_search import season_search_service
+from app.services.sonarr import sonarr_client
 from app.services.torznab_renderer import torznab_renderer
 
 logger = logging.getLogger(__name__)
@@ -96,6 +102,18 @@ async def handle_tvsearch(
     categories: Optional[list[int]] = None,
 ) -> Response:
     """Handle a Sonarr TV search."""
+    if season and season > 0 and episode is None:
+        # Live-action title searches keep the generic path.
+        anime_title = (
+            query
+            and TORZNAB_CATEGORY_ANIME in (categories or [])
+            and TORZNAB_CATEGORY_LIVE_ACTION_ENGLISH not in (categories or [])
+        )
+        if tvdb_id is not None or anime_title:
+            return await handle_season_search(
+                tvdb_id, season, query, limit, offset, categories
+            )
+
     if tvdb_id is None:
         if query:
             return await handle_search(
@@ -111,11 +129,27 @@ async def handle_tvsearch(
         )
         return await handle_search("", limit, offset, categories=categories)
 
-    if season is None or episode is None:
-        logger.warning("tvsearch for TVDB %s missing season/episode", tvdb_id)
-        return create_empty_rss()
-
     try:
+        # Sonarr's anime ID search sends the absolute number in q.
+        if (
+            season is None
+            and episode is None
+            and categories == [TORZNAB_CATEGORY_ANIME]
+            and query
+            and len(query) <= 5
+            and query.isdecimal()
+            and int(query) > 0
+        ):
+            info = await sonarr_client.get_episode_by_absolute_number(
+                tvdb_id, int(query)
+            )
+            if info:
+                season, episode = info.season_number, info.episode_number
+
+        if season is None or episode is None:
+            logger.warning("tvsearch for TVDB %s missing season/episode", tvdb_id)
+            return create_empty_rss()
+
         results, attrs = await core_search_service.tv_search(
             tvdb_id, season, episode, limit + offset, categories=categories
         )
@@ -137,6 +171,45 @@ async def handle_tvsearch(
             tvdb_id=attrs.get("tvdb_id") if attrs else tvdb_id,
             season=attrs.get("season") if attrs else season,
             episode=attrs.get("episode") if attrs else episode,
+        ),
+        media_type="application/xml",
+    )
+
+
+async def handle_season_search(
+    tvdb_id: Optional[int],
+    season: int,
+    query: Optional[str],
+    limit: int,
+    offset: int,
+    categories: Optional[list[int]] = None,
+) -> Response:
+    """Handle a search for every episode of one season."""
+    try:
+        results = await season_search_service.search(
+            season,
+            tvdb_id=tvdb_id,
+            query=query,
+            limit=limit + offset,
+            categories=categories,
+        )
+    except Exception as e:
+        logger.error(
+            "Season search failed for TVDB %s query %r season %s: %s",
+            tvdb_id,
+            query,
+            season,
+            e,
+            exc_info=True,
+        )
+        return create_empty_rss()
+
+    # Each title carries its own episode, so no episode attribute is sent.
+    return Response(
+        content=torznab_renderer.render(
+            results[offset : offset + limit],
+            tvdb_id=tvdb_id,
+            season=season if tvdb_id is not None else None,
         ),
         media_type="application/xml",
     )

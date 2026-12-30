@@ -6,13 +6,10 @@ losing a correct release is worse than letting a wrong one through.
 
 import re
 import unicodedata
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
-from app.services.metadata import TvSearchContext
-from app.services.release_parser import ParsedRelease
-
-# Above this, a number next to a season is an absolute number, as in S31E1156.
-MAX_SEASONAL_EPISODE = 30
+from app.services.metadata import MAX_SEASONAL_EPISODE, TvSearchContext
+from app.services.release_parser import PICTURE_SIZE, ParsedRelease
 
 _EPISODE_MARKER = re.compile(
     r"\s-\s*\d|\bS\d+|\bEP?\s?\d+|\bSeason\b|\b\d+(?:st|nd|rd|th)\s+Season\b"
@@ -34,6 +31,39 @@ _NAMED_SEASON = re.compile(
 _SPECIAL_KEYWORD = re.compile(
     r"(?:(?<![a-z])|(?<=\dE))(?:TV)?(?:OVA|OAD|Special)s?(?![a-z])", re.IGNORECASE
 )
+_LABEL_GROUP = r"^\s*\[(?!(?:OVA|OAD|(?:TV\s*)?Special)s?\])[^\]]*\]"
+_YEAR = r"(?:19|20)\d{2}\b"
+# A year after a dash is not an episode number.
+_NUMBER_MARKER = rf"\s-\s*(?!{_YEAR})\d|\bS\d+\s?E\d+|\bEP?\s?\d+"
+_BARE_NUMBER = rf"\s(?!{_YEAR})\d{{1,4}}(?:v\d+)?(?=\s|$)"
+_EXTRA = r"(?:(?<![a-z])|(?<=\de))(?:tv\s?)?{}s?(?![a-z])"
+_OVA_LABEL = re.compile(_EXTRA.format("(?:ova|oad)"))
+_EXTRA_LABEL = re.compile(_EXTRA.format("(?:ova|oad|special)"))
+# After the episode number, "Special" can also start or end an episode title.
+_SPECIAL_AFTER_NUMBER = re.compile(
+    r"^[\s\d-]*(?:v\d+)?[\s-]*(?:tv\s?)?specials?\s*-?\s*"
+    r"(?=$|[\[(]|\d|web|bd|blu)"
+    r"|[\[(][^\])]*(?<![a-z])specials?(?![a-z]|\s+edition)[^\])]*[\])]"
+)
+_SPECIAL_SEASON = re.compile(r"\bs0+\s?e\d")
+ROMAN_NUMERALS = {
+    "i": 1,
+    "ii": 2,
+    "iii": 3,
+    "iv": 4,
+    "v": 5,
+    "vi": 6,
+    "vii": 7,
+    "viii": 8,
+    "ix": 9,
+    "x": 10,
+    "xi": 11,
+    "xii": 12,
+    "xiii": 13,
+}
+# Larger numbers, as in "Mob Psycho 100", are part of a name.
+MAX_SEQUEL_NUMBER = 13
+_SEQUEL = re.compile(r"(.*\S)\s+(\d{1,2}|[ivx]+)\s*", re.IGNORECASE)
 _SPECIAL_NUMBER = re.compile(r"\bS00E(\d{1,3})", re.IGNORECASE)
 
 
@@ -79,12 +109,86 @@ def special_rejection(parsed: ParsedRelease, context: TvSearchContext) -> Option
     episode_title = "".join(_words(context.episode_title or ""))
     if episode_title and episode_title in "".join(_words(parsed.original_title)):
         return None
-    if not _SPECIAL_KEYWORD.search(parsed.original_title.replace("_", " ")):
+    if not names_special(parsed):
         return "keyword is only part of another word"
     numbers = {int(n) for n in _SPECIAL_NUMBER.findall(parsed.original_title)}
     if numbers and context.season == 0 and context.episode not in numbers:
         return f"release names S00E{min(numbers):02d}"
     return None
+
+
+def conflicts_with_first_season(
+    parsed: ParsedRelease, years: List[int], titles: List[str]
+) -> bool:
+    """Return whether a release names a year outside the first season.
+
+    Years inside a requested title, such as "Maou 2099", are ignored. After the
+    episode number only a bracketed year counts, not CRCs or episode titles.
+
+    Args:
+        parsed: Parsed release
+        years: Years in which the first season aired
+        titles: Titles of the requested series
+    """
+    if not years:
+        return False
+    text = _outside_titles(PICTURE_SIZE.sub(" ", parsed.original_title), titles)
+    marker = re.search(_NUMBER_MARKER, text, re.IGNORECASE)
+    name = text[: marker.start()] if marker else text
+    details = text[marker.start() :] if marker else ""
+    named = re.findall(rf"\b({_YEAR})", name)
+    named += re.findall(rf"[\[(]\s*({_YEAR})\s*[\])]", details)
+    return any(int(year) not in years for year in named)
+
+
+def names_extra(parsed: ParsedRelease, titles: List[str]) -> bool:
+    """Return whether a release is labeled as an OVA, OAD or special.
+
+    Labels inside a requested title, such as "Special A", are ignored.
+    """
+    text = _outside_titles(parsed.original_title, titles)
+    if _SPECIAL_SEASON.search(text) or _OVA_LABEL.search(text):
+        return True
+    marker = re.search(f"{_NUMBER_MARKER}|{_BARE_NUMBER}", text, re.IGNORECASE)
+    if not marker:
+        return bool(_EXTRA_LABEL.search(text))
+    return bool(
+        _EXTRA_LABEL.search(text[: marker.start()])
+        or _SPECIAL_AFTER_NUMBER.search(text[marker.end() :])
+    )
+
+
+def names_later_sequel(parsed: ParsedRelease, titles: List[str], season: int) -> bool:
+    """Return whether a sequel number after the title is above the season.
+
+    "One Punch Man 3 - 05" is not season 1, although it names no season.
+    """
+    text = re.sub(_LABEL_GROUP, "", parsed.original_title, flags=re.IGNORECASE)
+    text = re.sub(r"[._]", " ", text)
+    numbers = "|".join(str(number) for number in parsed.episode_numbers) or "0"
+    marker = re.search(
+        rf"{_NUMBER_MARKER}|\bS\d+\b|\s0*(?:{numbers})(?:v\d+)?(?=\s*(?:[\[(]|$))",
+        text,
+        re.IGNORECASE,
+    )
+    if not marker or has_exact_title(text[: marker.start()], titles):
+        return False
+    for alias in _ALIAS_SEPARATOR.split(text[: marker.start()]):
+        match = _SEQUEL.fullmatch(alias.strip())
+        if not match:
+            continue
+        token = match.group(2).casefold()
+        number = int(token) if token.isdigit() else ROMAN_NUMERALS.get(token, 0)
+        if season < number <= MAX_SEQUEL_NUMBER and has_exact_title(
+            match.group(1), titles
+        ):
+            return True
+    return False
+
+
+def names_special(parsed: ParsedRelease) -> bool:
+    """Recognize explicit OVA, OAD and special labels, including OVA05."""
+    return bool(_SPECIAL_KEYWORD.search(parsed.original_title.replace("_", " ")))
 
 
 def names_exact_series(
@@ -114,7 +218,41 @@ def names_exact_series(
     )
     if not marker:
         return False
-    name = re.sub(r"[\[(](?:19|20)\d{2}[\])]", " ", text[: marker.start()])
+    name = text[: marker.start()]
+    if has_exact_title(name, titles):
+        return True
+    # A series may have an optional release year. Named entries below must
+    # retain it because two different seasons can share the rest of the title.
+    without_year = re.sub(r"[\[(](?:19|20)\d{2}[\])]", " ", name)
+    return without_year != name and has_exact_title(without_year, titles)
+
+
+def names_fallback_series(parsed: ParsedRelease, title: str) -> bool:
+    """Recognize a raw absolute release by its parsed name or a full alias."""
+    wanted = _key(_words(title))
+    if not wanted:
+        return False
+    if _key(_words(parsed.series_title or "")) == wanted:
+        return True
+    name = re.sub(r"^\s*\[[^\]]*\]", "", parsed.original_title)
+    name = re.split(r"\s-\s*\d", name, maxsplit=1)[0]
+    return any(_key(_words(alias)) == wanted for alias in name.split("|"))
+
+
+def names_exact_entry(parsed: ParsedRelease, titles: List[str], episode: int) -> bool:
+    """Require the mapped season or cour name immediately before its own number."""
+    if parsed.episode_numbers != [episode]:
+        return False
+    text = re.sub(r"^\s*\[[^\]]*\]", "", parsed.original_title)
+    text = re.sub(r"[._]", " ", text)
+    marker = re.search(
+        rf"(?:\s-\s*|\bS0?1E)0*{episode}(?:v\d+)?\b", text, re.IGNORECASE
+    )
+    return bool(marker and has_exact_title(text[: marker.start()], titles))
+
+
+def has_exact_title(name: str, titles: List[str]) -> bool:
+    """Check a complete name or a list of aliases against the requested titles."""
     known = {_key(_words(title)) for title in titles} - {""}
     if _key(_words(name)) in known:
         return True
@@ -142,6 +280,46 @@ def _named_seasons(parsed: ParsedRelease) -> Set[int]:
         for number in match
         if number
     }
+
+
+def _plain(text: str) -> str:
+    """Casefold text and remove accents."""
+    decomposed = unicodedata.normalize("NFKD", text.casefold().replace("&", " and "))
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
+
+
+def _outside_titles(name: str, titles: List[str]) -> str:
+    """Return plain release text without its group and the requested titles."""
+    text = re.sub(_LABEL_GROUP, "", name, flags=re.IGNORECASE)
+    text = re.sub(r"[._]", " ", _plain(text))
+    wanted = set(titles)
+    for title in titles:
+        # A release can use the subtitle alone, but one word could be a label.
+        parts = re.split(r":\s|\s-\s", title)
+        wanted.update(part for part in parts if len(_words(part)) > 1)
+    for title in sorted(wanted, key=len, reverse=True):
+        pattern, words = _title_pattern(title)
+        if words:
+            text = re.sub(pattern, " ", text, count=1 if words == 1 else 0)
+    return text
+
+
+def _title_pattern(title: str) -> Tuple[str, int]:
+    """Build a pattern for a title in plain text and count its words."""
+    tokens = list(re.finditer(r"[^\W_]+", _plain(title)))
+    pattern = r"(?<![^\W_])"
+    for index, token in enumerate(tokens):
+        if index:
+            gap = token.string[tokens[index - 1].end() : token.start()]
+            # Do not join a title to a word in the next bracket.
+            pattern += r"[\W_]*" if re.search(r"[\[\]()]", gap) else r"[^\w\[\]()]*"
+        # Long vowels can be written in several ways, as in _key.
+        word = re.sub(r"uu|ou|oo", lambda match: match.group()[0], token.group())
+        word = word.replace("u", "uu?").replace("o", "o[uo]?")
+        if index == 0 and len(tokens) > 1 and token.group() in {"a", "an", "the"}:
+            word = f"(?:{word})?"
+        pattern += word
+    return pattern + r"(?![^\W_])", len(tokens)
 
 
 def _release_names(parsed: ParsedRelease) -> List[str]:
@@ -178,9 +356,7 @@ def _starts_with(words: List[str], prefix: List[str]) -> bool:
 
 
 def _words(title: str) -> List[str]:
-    decomposed = unicodedata.normalize("NFKD", title.casefold().replace("&", " and "))
-    plain = "".join(char for char in decomposed if not unicodedata.combining(char))
-    words = re.sub(r"[^a-z0-9]+", " ", plain).split()
+    words = re.sub(r"[^a-z0-9]+", " ", _plain(title)).split()
     return words[1:] if len(words) > 1 and words[0] in {"a", "an", "the"} else words
 
 

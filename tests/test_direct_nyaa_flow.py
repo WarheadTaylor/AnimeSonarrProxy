@@ -582,7 +582,7 @@ async def test_generic_tvsearch_filters_known_seasonal_mismatches(monkeypatch):
         guid="https://nyaa.si/view/fourth-10",
         seeders=20,
     )
-    ambiguous_absolute = make_result(
+    unrelated_absolute = make_result(
         "[SubsPlease] One Piece - 1156 (1080p) [ABC123].mkv",
         guid="https://nyaa.si/view/absolute",
         seeders=5,
@@ -593,7 +593,7 @@ async def test_generic_tvsearch_filters_known_seasonal_mismatches(monkeypatch):
             wrong_fourth_09,
             valid_s4_10,
             valid_fourth_10,
-            ambiguous_absolute,
+            unrelated_absolute,
         ]
     )
     monkeypatch.setattr(core_module, "nyaa_client", nyaa)
@@ -608,7 +608,6 @@ async def test_generic_tvsearch_filters_known_seasonal_mismatches(monkeypatch):
     assert [result.guid for result in results] == [
         "https://nyaa.si/view/fourth-10",
         "https://nyaa.si/view/s4-10",
-        "https://nyaa.si/view/absolute",
     ]
 
 
