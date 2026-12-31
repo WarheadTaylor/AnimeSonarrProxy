@@ -20,6 +20,7 @@ from app.services.nyaa import (
 )
 from app.services.release_matcher import release_matcher
 from app.services.release_parser import release_parser
+from app.services.season_search import season_search_service
 from app.services.strict_matching import (
     conflicts_with_first_season,
     names_exact_series,
@@ -102,6 +103,24 @@ class CoreSearchService:
             for result in results
             if (normalized := release_matcher.match_tv(result, context)) is not None
         ]
+        if anime_episode and context.alternate_titles:
+            # Keep the main feed intact. A popular short alias can fill 75
+            # results by itself and is safe only with an exact name and number.
+            query = nyaa_client.build_episode_query(
+                context.alternate_titles[:3],
+                season,
+                episode,
+                absolute if season == 1 and absolute == episode else None,
+            )
+            releases = await nyaa_client.search(
+                query, limit=limit, categories=categories
+            )
+            matched.extend(
+                normalized
+                for result in releases
+                if (normalized := season_search_service.match_alias(result, context))
+                is not None
+            )
         if anime_episode and context.entry_titles and context.entry_episode:
             query = nyaa_client.build_entry_query(
                 context.entry_titles, context.entry_episode

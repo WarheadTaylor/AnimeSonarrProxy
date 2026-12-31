@@ -836,6 +836,54 @@ async def test_newznab_pages_preserve_all_results(
 
 
 @pytest.mark.asyncio
+async def test_filtered_first_season_pages_are_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Removing one sequel must not drop the release at each page boundary."""
+    monkeypatch.setattr(settings, "NEWZNAB_PROVIDERS", [make_provider()])
+    monkeypatch.setattr(settings, "API_KEY", "local-secret")
+    offsets = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params.get("offset", "0"))
+        offsets.append(offset)
+        items = []
+        for n in range(offset, min(offset + 100, 250)):
+            name = "Overlord.II.E04" if n == 1 else f"Overlord.S01E04.Group{n}"
+            items.append(
+                f"<item><title>{name}</title><guid>G{n}</guid>"
+                "<pubDate>Thu, 01 Jan 2026 00:00:00 +0000</pubDate></item>"
+            )
+        return httpx.Response(
+            200,
+            text=f'<rss xmlns:newznab="{NEWZNAB_NS}"><channel>'
+            f'<newznab:response offset="{offset}" total="250"/>'
+            f'{"".join(items)}</channel></rss>',
+        )
+
+    app = FastAPI()
+    app.include_router(newznab_module.router)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as upstream:
+        monkeypatch.setattr(newznab_module.newznab_client, "_client", upstream)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://proxy.local"
+        ) as client:
+            titles = []
+            for offset, count in [(0, 100), (100, 100), (200, 49)]:
+                response = await client.get(
+                    "/newznab?t=tvsearch&q=Overlord&season=1&limit=100"
+                    f"&offset={offset}&apikey=local-secret"
+                )
+                root = ET.fromstring(response.content)
+                assert root.find(f".//{{{NEWZNAB_NS}}}response").get("total") == "249"
+                page = [item.findtext("title") for item in root.findall(".//item")]
+                assert len(page) == count
+                titles.extend(page)
+    assert titles == [f"Overlord.S01E04.Group{n}" for n in range(250) if n != 1]
+    assert offsets == [0, 100, 200]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("episode,expected", [(1, 0), (2, 1)])
 async def test_generic_explicit_episode_still_filters(
     monkeypatch: pytest.MonkeyPatch, episode: int, expected: int

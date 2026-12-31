@@ -16,7 +16,8 @@ from app.services.newznab import (
 )
 from app.services.release_matcher import release_matcher
 from app.services.release_parser import release_parser
-from app.services.strict_matching import names_extra
+from app.services.sonarr import sonarr_client
+from app.services.strict_matching import names_extra, names_later_sequel
 
 logger = logging.getLogger(__name__)
 
@@ -96,26 +97,53 @@ class NewznabCoreService:
         Providers resolve identifiers even when local metadata is unavailable.
         """
         providers = configured_newznab_providers()
+        title = await self._first_season_title(params)
+        # Rank and page the same filtered set for every offset. Reuse the
+        # bounded full-feed cache for later pages of the same season search.
+        upstream_limit = settings.MAX_RESULTS_PER_QUERY if title else limit
         batches = await asyncio.gather(
             *(
                 newznab_client.search(
                     provider,
                     {
                         **params,
-                        "limit": limit,
+                        "limit": upstream_limit,
                         "cat": self._categories(provider, categories),
                     },
                     fallback_categories=self._categories(provider, categories),
+                    fetch_all=bool(title),
                 )
                 for provider in providers
             )
         )
-        return self._rank(
-            [result for batch in batches for result in batch],
-            limit,
-            providers,
-            total=sum(getattr(batch, "total", len(batch)) for batch in batches),
-        )
+        results = [result for batch in batches for result in batch]
+        total = sum(getattr(batch, "total", len(batch)) for batch in batches)
+        if title:
+            results = [
+                r
+                for r in results
+                if not names_later_sequel(
+                    release_parser.parse(r.original_title or r.title), [title], 1
+                )
+            ]
+            total = len(results)
+        return self._rank(results, limit, providers, total=total)
+
+    async def _first_season_title(self, params: Dict[str, object]) -> Optional[str]:
+        """Only reject sequels such as Series.II.E04 under a confirmed name."""
+        if (
+            params.get("t") != "tvsearch"
+            or params.get("season") != 1
+            or params.get("ep") is not None
+        ):
+            return None
+        title = params.get("q")
+        tvdb_id = params.get("tvdbid")
+        if isinstance(tvdb_id, int):
+            series = await sonarr_client.get_series_by_tvdb_id(tvdb_id)
+            if series:
+                title = series.get("title")
+        return title if isinstance(title, str) and not title.isdecimal() else None
 
     async def generic_search(
         self,

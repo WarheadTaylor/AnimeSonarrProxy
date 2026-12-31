@@ -60,6 +60,8 @@ class EpisodeInfo(BaseModel):
     air_year: Optional[int] = None
     title: Optional[str] = None
     is_special: bool = False  # True if seasonNumber == 0
+    wanted: bool = False
+    alternate_titles: List[str] = Field(default_factory=list)
 
     @field_validator(
         "absolute_episode_number",
@@ -77,6 +79,30 @@ class EpisodeInfo(BaseModel):
     def search_number(self) -> Optional[int]:
         """Return the number Sonarr sends in an anime ID search."""
         return self.scene_absolute_episode_number or self.absolute_episode_number
+
+    @staticmethod
+    def _episode_titles(
+        series: Dict[str, Any], season: int, scene_season: Optional[int]
+    ) -> List[str]:
+        """Keep series aliases and names explicitly scoped to this season."""
+        titles = []
+        raw = series.get("alternateTitles")
+        for item in raw if isinstance(raw, list) else []:
+            if isinstance(item, str):
+                titles.append(item)
+                continue
+            if not isinstance(item, dict):
+                continue
+            tvdb = item.get("seasonNumber")
+            scene = item.get("sceneSeasonNumber")
+            if tvdb not in (None, -1, season) or scene not in (None, -1, season):
+                continue
+            if scene == season and scene_season and scene_season != season:
+                continue
+            title = item.get("title") or item.get("name")
+            if isinstance(title, str):
+                titles.append(title)
+        return titles
 
     @classmethod
     def from_sonarr_response(
@@ -98,4 +124,8 @@ class EpisodeInfo(BaseModel):
             air_year=int(air_year) if air_year.isdecimal() else None,
             title=episode.get("title"),
             is_special=(season_num == 0),
+            wanted=episode.get("monitored") is True and episode.get("hasFile") is False,
+            alternate_titles=cls._episode_titles(
+                series, season_num, episode.get("sceneSeasonNumber")
+            ),
         )

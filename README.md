@@ -67,10 +67,31 @@ year. Words and years in the requested title, such as `Special A` or
 For regular anime season searches, the proxy uses Sonarr's cached episode list
 and groups episode numbers into at most eight Nyaa queries. It returns individual
 episodes, skips packs and ambiguous matches, and puts the best result for each
-episode ahead of alternatives. The search targets up to the last 78 episodes of
-a long season. Without a Sonarr episode list, it queries episodes 1–26 and
+episode ahead of alternatives. Within each round, monitored episodes without
+files come first. If a season has more than 78 episodes and 1–78
+monitored gaps, the proxy targets the gaps across all resolutions. It can
+target up to 208 episode numbers per request. Larger seasons prioritize
+missing episodes and spread the available slots across the season.
+Without a Sonarr episode list, it queries episodes 1–26 and
 requires a season marker for TVDB requests. A title-only first-season search
 can also return plain episode numbers with the source titles unchanged.
+
+For long first seasons with matching absolute and season numbers, the proxy
+can narrow searches to 1080p releases such as `Black Clover - 100`. If at
+least a third of the wanted episodes in a group lack seeders, or the last
+three do, the remaining queries use all resolutions and include season
+markers. A repeated absolute number of 100
+or more is omitted from returned titles. Sonarr can then read `S01E100`
+without confusing it with an absolute-only search. Distinct numbers such as
+`S23E01 - 1156` are preserved.
+
+For regular anime, the proxy can also try Sonarr's alternate titles. It checks
+the full alias and requires the requested season marker for a later season.
+Named seasons with restarted numbers still require an episode mapping.
+First-season Newznab searches reject numbered sequels such as
+`Show.II.E04` when Sonarr or the query confirms `Show` as the series title.
+These searches reuse a bounded set of provider results and apply the filter
+before pagination.
 
 For anime episode searches without a TVDB ID, the proxy checks the requested
 title against the release name and rejects conflicting season markers. It leaves
