@@ -10,6 +10,7 @@ from app.api.torznab import parse_categories
 from app.config import settings
 from app.models import SearchResult
 from app.services.newznab import (
+    NewznabRateLimitError,
     configured_newznab_providers,
     get_newznab_provider,
     newznab_client,
@@ -172,6 +173,8 @@ async def handle_get(
 
     try:
         upstream = await newznab_client.get_nzb(provider, provider_guid)
+    except NewznabRateLimitError as exc:
+        raise rate_limited(exc.retry_after) from exc
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 404:
             raise HTTPException(status_code=404, detail="NZB not found") from exc
@@ -201,11 +204,28 @@ async def handle_get(
     )
 
 
+def rate_limited(retry_after: int) -> HTTPException:
+    """Create the error that makes a manager wait before it asks again."""
+    return HTTPException(
+        status_code=429,
+        detail="Upstream Newznab rate limit reached",
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
 def render_results(
     request: Request, results: list[SearchResult], limit: int, offset: int
 ) -> Response:
-    """Render paged Newznab RSS results."""
+    """Render paged Newznab RSS results.
+
+    An empty page is an HTTP 429 error while every provider is rate limited, so
+    that managers do not take it for a search without hits.
+    """
     paged = results[offset : offset + limit]
+    if not paged:
+        retry_after = newznab_core_service.rate_limit_remaining()
+        if retry_after:
+            raise rate_limited(retry_after)
     return Response(
         content=newznab_renderer.render(
             paged,

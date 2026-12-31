@@ -244,6 +244,7 @@ async def test_incomplete_searches_are_not_cached(
         bad_offset
     )
     healthy = True
+    upstream.now += newznab.NEWZNAB_COOLDOWN_INITIAL
     assert len(await client.search(make_provider(), QUERY, fetch_all=True)) == 150
 
 
@@ -396,14 +397,14 @@ def test_error_classification(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "error",
+    "error,cooldown",
     [
-        api_error(500, "Request limit reached"),
-        api_error(100, "Incorrect user credentials"),
-        api_error(500, "Request limit reached", status=500),
-        httpx.Response(401),
-        httpx.Response(403),
-        httpx.Response(429),
+        (api_error(500, "Request limit reached"), True),
+        (api_error(100, "Incorrect user credentials"), False),
+        (api_error(500, "Request limit reached", status=500), True),
+        (httpx.Response(401), False),
+        (httpx.Response(403), False),
+        (httpx.Response(429), True),
     ],
     ids=["quota", "login", "quota-http-500", "401", "403", "429"],
 )
@@ -413,6 +414,7 @@ async def test_blocking_error_stops_only_that_provider(
     tv_context: TvSearchContext,
     monkeypatch: pytest.MonkeyPatch,
     error: httpx.Response,
+    cooldown: bool,
 ) -> None:
     """One provider's quota or login error leaves the other's fallbacks running."""
     monkeypatch.setattr(
@@ -435,9 +437,9 @@ async def test_blocking_error_stops_only_that_provider(
     assert len(results) == 12
     assert {result.provider_id for result in results} == {"second"}
 
-    # There is no lockout: the next search asks the provider again.
+    # Only a rate limit also applies to the next search.
     await NewznabCoreService().tv_search(81797, 1, 5, 100)
-    assert upstream.count("first") == 2
+    assert upstream.count("first") == (1 if cooldown else 2)
 
 
 @pytest.mark.asyncio
@@ -522,6 +524,161 @@ async def test_error_log_has_code_and_no_credentials(
     assert "\n" not in messages[0]
     assert SECRET not in caplog.text
     assert "upstream%2Fsecret%2Bkey" not in caplog.text
+
+
+# Rate limit cooldown
+
+
+@pytest_asyncio.fixture
+async def manager(
+    client: NewznabClient, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Provide a Sonarr-like client of the proxy's API."""
+    monkeypatch.setattr(newznab_module, "newznab_client", client)
+    app = FastAPI()
+    app.include_router(newznab_module.router)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://proxy.local",
+        params={"apikey": "local-secret"},
+    ) as instance:
+        yield instance
+
+
+@pytest.mark.asyncio
+async def test_cooldown_doubles_until_the_provider_recovers(
+    client: NewznabClient, upstream: Upstream
+) -> None:
+    """Without Retry-After, repeated limits pause longer; a success resets that."""
+    upstream.respond = lambda request: httpx.Response(429)
+    for pause in [60, 120, 240, 480, 960, 1920, 3600, 3600]:
+        before = len(upstream.requests)
+        for query in ("a", "b"):
+            result = await client.search(make_provider(), {**QUERY, "q": query})
+            assert result.status is SearchStatus.BLOCKED
+        assert len(upstream.requests) == before + 1
+        assert client.cooldown_remaining(make_provider()) == pause
+        upstream.now += pause
+    upstream.respond = lambda request: feed(request, 1)
+    assert len(await client.search(make_provider(), QUERY)) == 1
+    upstream.respond = lambda request: httpx.Response(429)
+    await client.search(make_provider(), {**QUERY, "q": "c"})
+    assert client.cooldown_remaining(make_provider()) == 60
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_limits_count_once(
+    client: NewznabClient, upstream: Upstream
+) -> None:
+    """Errors from requests that were already running do not lengthen the pause."""
+    upstream.gate = asyncio.Event()
+    upstream.respond = lambda request: httpx.Response(429)
+    tasks = [
+        asyncio.create_task(client.search(make_provider(), {**QUERY, "q": str(n)}))
+        for n in range(3)
+    ]
+    while len(upstream.requests) < 3:
+        await asyncio.sleep(0)
+    upstream.gate.set()
+    await asyncio.gather(*tasks)
+    assert client.cooldown_remaining(make_provider()) == 60
+
+
+@pytest.mark.parametrize(
+    "value,seconds",
+    [
+        ("90", 90),
+        ("9999999", 86400),
+        ("Fri, 01 Jan 2100 00:00:00 GMT", 86400),
+        ("Thu, 01 Jan 2015 00:00:00 GMT", None),
+        ("0", None),
+        ("-5", None),
+        ("soon", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_retry_after_parsing(value: Optional[str], seconds: Optional[int]) -> None:
+    """Seconds and dates are accepted up to a day; other values are ignored."""
+    assert NewznabClient()._parse_retry_after(value) == seconds
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"t": "tvsearch", "cat": "5070"},
+        {"t": "tvsearch", "tvdbid": 81797, "season": 1, "ep": 5},
+        {"t": "search", "q": "One Piece 5"},
+        {"t": "movie", "q": "One Piece"},
+    ],
+    ids=["rss", "episode", "text", "movie"],
+)
+async def test_manager_is_told_to_wait(
+    manager: httpx.AsyncClient,
+    upstream: Upstream,
+    tv_context: TvSearchContext,
+    params: Dict[str, object],
+) -> None:
+    """A rate limit is an error for the manager instead of an empty feed."""
+    upstream.respond = lambda request: httpx.Response(
+        429, headers={"Retry-After": "90"}
+    )
+    response = await manager.get("/newznab", params=params)
+    assert (response.status_code, response.headers["retry-after"]) == (429, "90")
+    upstream.now += 30
+    response = await manager.get("/newznab", params=params)
+    assert (response.status_code, response.headers["retry-after"]) == (429, "60")
+    assert len(upstream.requests) == 1
+
+    upstream.now += 60
+    upstream.respond = lambda request: feed(request, 0)
+    assert (await manager.get("/newznab", params=params)).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_other_provider_keeps_the_search_successful(
+    manager: httpx.AsyncClient, upstream: Upstream, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An empty answer from an available provider is a valid result."""
+    monkeypatch.setattr(
+        settings,
+        "NEWZNAB_PROVIDERS",
+        [make_provider("first"), make_provider("second")],
+    )
+    upstream.respond = lambda request: (
+        httpx.Response(429) if request.url.host == "first.example" else feed(request, 0)
+    )
+    response = await manager.get("/newznab", params={"t": "search", "q": "One Piece"})
+    assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error",
+    [httpx.Response(429), api_error(501, "Download limit reached")],
+    ids=["429", "quota"],
+)
+async def test_download_limit_pauses_only_downloads(
+    manager: httpx.AsyncClient, upstream: Upstream, error: httpx.Response
+) -> None:
+    """Refused downloads are not repeated upstream, and searches still work."""
+    upstream.respond = lambda request: (
+        httpx.Response(error.status_code, content=error.content)
+        if request.url.params["t"] == "get"
+        else feed(request, 1)
+    )
+    download = {"t": "get", "provider": "first", "id": "abc"}
+    for _ in range(2):
+        response = await manager.get("/newznab", params=download)
+        assert (response.status_code, response.headers["retry-after"]) == (429, "60")
+    assert len(upstream.requests) == 1
+    response = await manager.get("/newznab", params={"t": "search", "q": "One Piece"})
+    assert response.status_code == 200
+
+    upstream.now += 60
+    upstream.respond = lambda request: httpx.Response(200, text="<nzb/>")
+    assert (await manager.get("/newznab", params=download)).text == "<nzb/>"
 
 
 # Page limit

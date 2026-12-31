@@ -71,6 +71,19 @@ class NewznabCoreService:
         matched = [result for results in provider_results for result in results]
         return self._rank(matched, limit, providers)
 
+    def rate_limit_remaining(self) -> int:
+        """Return the seconds until any provider can be searched again.
+
+        Zero means that at least one provider is not rate limited.
+        """
+        return min(
+            (
+                newznab_client.cooldown_remaining(provider)
+                for provider in configured_newznab_providers()
+            ),
+            default=0,
+        )
+
     async def structured_search(
         self,
         params: Dict[str, object],
