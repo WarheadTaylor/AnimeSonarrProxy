@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import math
 import re
 import time
 from datetime import datetime, timezone
@@ -32,6 +33,13 @@ NEWZNAB_FULL_PAGE_SIZE = 100
 # Quota codes: 500/501 are in the nZEDb API specification; its server sends 429.
 NEWZNAB_QUOTA_ERROR_CODES = {429, 500, 501}
 
+# Pause after a rate limit without a usable Retry-After header (seconds). It
+# doubles each time the provider is still limited when the pause ends.
+NEWZNAB_COOLDOWN_INITIAL = 60
+NEWZNAB_COOLDOWN_MAX = 3600
+# Longest Retry-After value to accept (seconds).
+NEWZNAB_RETRY_AFTER_MAX = 86400
+
 NON_SEARCH_PARAMS = {"t", "cat", "limit", "offset"}
 
 
@@ -45,6 +53,14 @@ class SearchStatus(Enum):
     FAILED = "failed"
     # The provider rejected the account or its quota is used up.
     BLOCKED = "blocked"
+
+
+class NewznabRateLimitError(Exception):
+    """A provider is rate limited and must not be asked again yet."""
+
+    def __init__(self, retry_after: int) -> None:
+        super().__init__(f"Rate limited for {retry_after} seconds")
+        self.retry_after = retry_after
 
 
 class NewznabResults(List[SearchResult]):
@@ -129,6 +145,9 @@ class NewznabClient:
         # Keys contain upstream API keys and must never be logged.
         self._cache: Dict[Tuple[Any, ...], Tuple[float, NewznabResults]] = {}
         self._in_flight: Dict[Tuple[Any, ...], "asyncio.Task[NewznabResults]"] = {}
+        # End time and unhinted length of the latest cooldown. Searches and
+        # downloads have separate quotas. Keys contain API keys, as above.
+        self._cooldowns: Dict[Tuple[str, str, bool], Tuple[float, float]] = {}
 
     async def start(self) -> None:
         """Create the shared HTTP client used for upstream requests."""
@@ -150,6 +169,57 @@ class NewznabClient:
         """Clear cached upstream search results."""
         self._cache.clear()
 
+    def cooldown_remaining(
+        self, provider: NewznabProviderSettings, *, download: bool = False
+    ) -> int:
+        """Return the seconds until a rate-limited provider may be asked again.
+
+        Searches and downloads are limited separately. Zero means not limited.
+        """
+        key = (provider.api_url, provider.api_key, download)
+        until, _ = self._cooldowns.get(key, (0.0, 0.0))
+        return max(0, math.ceil(until - self._clock()))
+
+    def _start_cooldown(
+        self,
+        provider: NewznabProviderSettings,
+        retry_after: Optional[str],
+        *,
+        download: bool = False,
+    ) -> int:
+        """Pause requests to a rate-limited provider and return the seconds left."""
+        key = (provider.api_url, provider.api_key, download)
+        now = self._clock()
+        until, delay = self._cooldowns.get(key, (0.0, 0.0))
+        # Errors from requests that were already running are not a new refusal.
+        if until <= now:
+            delay = min(delay * 2 or NEWZNAB_COOLDOWN_INITIAL, NEWZNAB_COOLDOWN_MAX)
+        seconds = self._parse_retry_after(retry_after) or delay
+        self._cooldowns[key] = (max(until, now + seconds), delay)
+        return self.cooldown_remaining(provider, download=download)
+
+    def _end_cooldown(
+        self, provider: NewznabProviderSettings, *, download: bool = False
+    ) -> None:
+        """Forget an expired cooldown after the provider accepts a request."""
+        if not self.cooldown_remaining(provider, download=download):
+            self._cooldowns.pop((provider.api_url, provider.api_key, download), None)
+
+    def _parse_retry_after(self, value: Optional[str]) -> Optional[float]:
+        """Return the seconds in a Retry-After header, or None if it is unusable."""
+        value = (value or "").strip()
+        if value.isascii() and value.isdecimal():
+            seconds = float(value)
+        else:
+            try:
+                date = parsedate_to_datetime(value)
+            except (TypeError, ValueError):
+                return None
+            if date.tzinfo is None:
+                date = date.replace(tzinfo=timezone.utc)
+            seconds = (date - datetime.now(timezone.utc)).total_seconds()
+        return min(seconds, NEWZNAB_RETRY_AFTER_MAX) if seconds > 0 else None
+
     async def search(
         self,
         provider: NewznabProviderSettings,
@@ -165,6 +235,7 @@ class NewznabClient:
         Reuse recent complete results, and share a fetch that is already running.
         Pass the same ``stop`` event to related searches of one provider: an
         account or quota error sets it, and no further pages are then requested.
+        A rate-limited provider is not asked again until its cooldown ends.
         """
         request_params = self._request_params(provider, params)
         target = max(0, int(params.get("limit", 100)))
@@ -200,6 +271,10 @@ class NewznabClient:
                 logger.debug("Newznab provider %s search cache hit", provider.id)
                 return cached.detached_copy()
             if stop is not None and stop.is_set():
+                break
+            if self.cooldown_remaining(provider):
+                logger.debug("Newznab provider %s is rate limited", provider.id)
+                results = NewznabResults([], status=SearchStatus.BLOCKED)
                 break
             task = self._in_flight.get(key)
             shared = task is not None
@@ -283,6 +358,9 @@ class NewznabClient:
         while True:
             if stop is not None and stop.is_set():
                 return NewznabResults(results, status=SearchStatus.FAILED)
+            # Another search may have reached the limit since the last page.
+            if self.cooldown_remaining(provider):
+                return NewznabResults(results, status=SearchStatus.BLOCKED)
             try:
                 client = await self._get_client()
                 response = await client.get(
@@ -310,7 +388,11 @@ class NewznabClient:
                     return NewznabResults(
                         results,
                         status=self._report_failure(
-                            provider, "API error", response.status_code, error
+                            provider,
+                            "API error",
+                            response.status_code,
+                            error,
+                            response.headers.get("retry-after"),
                         ),
                     )
                 if root.find(".//channel") is None:
@@ -319,6 +401,7 @@ class NewznabClient:
                         provider.id,
                     )
                     return NewznabResults(results, status=SearchStatus.FAILED)
+            self._end_cooldown(provider)
             pagination = root.find(f".//{{{NEWZNAB_NS}}}response")
             offset += count
             total = (
@@ -403,7 +486,11 @@ class NewznabClient:
         except ET.ParseError:
             error = None
         return self._report_failure(
-            provider, type(exc).__name__, exc.response.status_code, error
+            provider,
+            type(exc).__name__,
+            exc.response.status_code,
+            error,
+            exc.response.headers.get("retry-after"),
         )
 
     def _report_failure(
@@ -412,6 +499,7 @@ class NewznabClient:
         kind: str,
         status_code: Optional[int],
         error: Optional[ET.Element],
+        retry_after: Optional[str] = None,
     ) -> SearchStatus:
         """Log a search failure and decide whether the provider must be left alone."""
         code = error.get("code", "") if error is not None else ""
@@ -419,6 +507,10 @@ class NewznabClient:
         blocked = self._is_blocking_error(
             status_code, self._safe_int(code), description
         )
+        consequence = "; no more requests to it for this search" if blocked else ""
+        if self._is_rate_limit(status_code, self._safe_int(code), description):
+            seconds = self._start_cooldown(provider, retry_after)
+            consequence = f"; no more searches on it for {seconds} seconds"
         logger.warning(
             "Newznab provider %s search failed: %s status=%s code=%s description=%r%s",
             provider.id,
@@ -426,9 +518,19 @@ class NewznabClient:
             status_code,
             self._redact(provider, code) or None,
             self._redact(provider, description),
-            "; no more requests to it for this search" if blocked else "",
+            consequence,
         )
         return SearchStatus.BLOCKED if blocked else SearchStatus.FAILED
+
+    def _is_rate_limit(
+        self, status_code: Optional[int], code: int, description: str
+    ) -> bool:
+        """Return whether an error means that a request or download quota is used up."""
+        return (
+            status_code == 429
+            or code in NEWZNAB_QUOTA_ERROR_CODES
+            or "request limit reached" in description.casefold()
+        )
 
     def _is_blocking_error(
         self, status_code: Optional[int], code: int, description: str
@@ -438,15 +540,11 @@ class NewznabClient:
         Newznab codes 100-199 are account errors. Codes 200-399 concern the call
         or its content, such as an unsupported function or parameter.
         """
-        if status_code == 429 or "request limit reached" in description.casefold():
+        if self._is_rate_limit(status_code, code, description):
             return True
         if 200 <= code <= 399:
             return False
-        return (
-            status_code in {401, 403}
-            or 100 <= code <= 199
-            or code in NEWZNAB_QUOTA_ERROR_CODES
-        )
+        return status_code in {401, 403} or 100 <= code <= 199
 
     def _redact(self, provider: NewznabProviderSettings, text: str) -> str:
         """Remove the API key and URLs from provider text, and shorten it."""
@@ -462,7 +560,14 @@ class NewznabClient:
     async def get_nzb(
         self, provider: NewznabProviderSettings, provider_guid: str
     ) -> httpx.Response:
-        """Fetch one NZB from an upstream provider."""
+        """Fetch one NZB from an upstream provider.
+
+        Raises NewznabRateLimitError, without a request during a cooldown, if the
+        provider's download limit is reached.
+        """
+        remaining = self.cooldown_remaining(provider, download=True)
+        if remaining:
+            raise NewznabRateLimitError(remaining)
         client = await self._get_client()
         response = await client.get(
             provider.api_url,
@@ -473,7 +578,31 @@ class NewznabClient:
             },
             timeout=provider.timeout,
         )
+        error = None
+        # Providers can report a used-up quota in a document with HTTP 200.
+        if b"<error" in response.content[:1000]:
+            try:
+                error = self._find_error(ET.fromstring(response.content))
+            except ET.ParseError:
+                pass
+        code = error.get("code", "") if error is not None else ""
+        description = error.get("description", "") if error is not None else ""
+        if self._is_rate_limit(response.status_code, self._safe_int(code), description):
+            seconds = self._start_cooldown(
+                provider, response.headers.get("retry-after"), download=True
+            )
+            logger.warning(
+                "Newznab provider %s get failed: status=%s code=%s description=%r; "
+                "no more downloads from it for %s seconds",
+                provider.id,
+                response.status_code,
+                self._redact(provider, code) or None,
+                self._redact(provider, description),
+                seconds,
+            )
+            raise NewznabRateLimitError(seconds)
         response.raise_for_status()
+        self._end_cooldown(provider, download=True)
         return response
 
     async def _get_client(self) -> httpx.AsyncClient:

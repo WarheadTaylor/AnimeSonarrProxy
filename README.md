@@ -341,8 +341,15 @@ To limit upstream requests:
 
 - Complete results of identical searches are reused for 60 seconds. RSS requests
   without a search term or ID are always fetched again.
-- An account, login, or quota error stops the remaining requests to that provider
-  for the current search. Other providers continue.
+- An account or login error stops the remaining requests to that provider for the
+  current search. Other providers continue.
+- After a rate limit or quota error, the proxy sends no more searches to that
+  provider for the time in its `Retry-After` header. Without the header, the pause
+  is 60 seconds and doubles up to one hour while the provider stays limited.
+  Downloads have their own pause.
+- While all providers are paused, searches without results return HTTP 429 with
+  `Retry-After`, so that Sonarr and Radarr wait too. Downloads from a paused
+  provider do the same.
 - `NEWZNAB_MAX_PAGES_PER_QUERY` limits the pages fetched for one upstream query.
   The default covers 1,000 results at 100 per page. When the manager requests
   fewer results per page, more pages are allowed to cover the same number. The log
@@ -417,6 +424,7 @@ python -m pytest tests/test_newznab_flow.py
 | --- | --- |
 | HTTP 403 | The manager must use the proxy's `API_KEY`. |
 | `/newznab` search returns HTTP 503 | Configure at least one enabled provider with a URL and API key. |
+| `/newznab` returns HTTP 429 | The upstream request or download limit is reached. Wait for the time in `Retry-After`. The log shows the provider and its error. |
 | Nyaa returns no results | Include a supported `cat` value. Metadata or match filtering can also exclude results. Check service logs. |
 | `/newznab` search is empty or incomplete | Check the log for `search failed` or `search stopped at the limit`. Provider errors are logged with their code and description. |
 | NZB download fails | Check provider credentials and the proxy address in the download link. Set `PUBLIC_BASE_URL` if needed. |
