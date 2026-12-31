@@ -1,6 +1,7 @@
 """Resolve manager requests into search contexts for Nyaa."""
 
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import List, Optional
 
@@ -17,6 +18,10 @@ logger = logging.getLogger(__name__)
 
 # Higher episode numbers can continue through a TVDB season boundary.
 MAX_SEASONAL_EPISODE = 30
+ALIAS_SEASON = re.compile(
+    r"\s+(?:S(\d{1,2})|Season (\d{1,2})|(\d{1,2})(?:st|nd|rd|th) Season)$",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -45,6 +50,9 @@ class TvSearchContext:
     # absolute number differs and no scene number confirms it.
     scene_number_override: bool = False
     first_season_years: List[int] = field(default_factory=list)
+    # Only use these Sonarr aliases after checking the full release name.
+    alternate_titles: List[str] = field(default_factory=list)
+    wanted: bool = False
 
     @property
     def confirmed_titles(self) -> list[str]:
@@ -281,7 +289,39 @@ class MetadataResolver:
             absolute_is_series_wide=counts_whole_series,
             scene_number_override=scene_number_override,
             first_season_years=first_season_years,
+            alternate_titles=(
+                self._anime_aliases(episode_info, first_season_years)
+                if episode_info and season > 0 and not is_live_action
+                else []
+            ),
+            wanted=bool(episode_info and episode_info.wanted),
         )
+
+    def _anime_aliases(self, info: EpisodeInfo, years: List[int]) -> List[str]:
+        """Extract short names, requiring a matching marker for later seasons."""
+        aliases = []
+        for alias in self._dedupe(info.alternate_titles):
+            marker = ALIAS_SEASON.search(alias)
+            if marker:
+                if next(int(n) for n in marker.groups() if n) != info.season_number:
+                    continue
+                alias = alias[: marker.start()]
+            if len(alias) > 96 or alias.isdecimal():
+                continue
+            if (
+                info.season_number == 1
+                and alias.casefold() == info.series_title.casefold()
+            ):
+                continue
+            if re.search(r"\b(?:OVA|OAD|Special|Movie)s?\b", alias, re.I):
+                continue
+            if years and any(
+                int(year) not in years
+                for year in re.findall(r"\b((?:19|20)\d{2})\b", alias)
+            ):
+                continue
+            aliases.append(alias)
+        return sorted(self._dedupe(aliases), key=len)
 
     def _local_tv_titles(
         self,

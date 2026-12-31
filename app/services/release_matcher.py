@@ -15,6 +15,7 @@ from app.services.metadata import (
 from app.services.release_parser import (
     DASHED_DECIMAL,
     HOME_VERSION,
+    SEASON_EPISODE,
     UNDASHED_DECIMAL,
     ParsedRelease,
     release_parser,
@@ -488,6 +489,26 @@ class ReleaseMatcher:
             return seasonal_match
         if (
             context.season == 1
+            and context.absolute_episode == context.episode
+            and context.episode > MAX_SEASONAL_EPISODE
+            and parsed.season_numbers
+        ):
+            # S02E113 alone contradicts S01E113. In S03E10 - 113 the
+            # parser separately confirmed an adjacent absolute number.
+            markers = {
+                (int(s), int(e))
+                for s, e in SEASON_EPISODE.findall(parsed.original_title)
+            }
+            if not markers:
+                return seasonal_match
+            if len(markers) != 1:
+                return False
+            named_season, named_episode = markers.pop()
+            if named_season == 1:
+                return named_episode == context.episode
+            return named_episode != context.episode and absolute_match
+        if (
+            context.season == 1
             and 1 in parsed.season_numbers
             and context.absolute_episode <= MAX_SEASONAL_EPISODE
         ):
@@ -522,14 +543,29 @@ class ReleaseMatcher:
             display_title = f"{context.returned_title} | {matched_title}"
 
         parts = [display_title, episode_part]
+        # Sonarr reads "S01E100 - 100" as an unscoped absolute number and
+        # loses the series. Keep distinct absolutes such as S23E01 - 1156.
+        duplicate_long_number = (
+            context.episode >= 100
+            and context.absolute_episode == context.episode
+            and not context.is_special
+        )
         if (
             context.absolute_episode
             and not context.is_live_action
             and not context.scene_number_override
+            and not duplicate_long_number
         ):
             parts.append(str(context.absolute_episode))
         title = f"{group}{' - '.join(parts)}"
         metadata = self._metadata(parsed)
+        if duplicate_long_number:
+            # A source may already include the same absolute suffix.
+            metadata = re.sub(
+                rf"^0*{context.episode}(?=\s*(?:[\[(]|$|\d{{3,4}}[pi]\b))",
+                "",
+                metadata,
+            ).lstrip()
         if metadata and context.absolute_episode is None:
             return f"{title} - {metadata}".strip()
         return f"{title} {metadata}".strip()

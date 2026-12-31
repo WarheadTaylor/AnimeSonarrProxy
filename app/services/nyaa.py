@@ -625,9 +625,28 @@ class NyaaClient:
             query = expanded
         return query
 
-    def build_first_season_retry(self, title: str, numbers: List[int]) -> str:
-        """Join the title to each bare number so sequels cannot fill the page."""
+    def build_long_season_query(self, title: str, numbers: List[int]) -> str:
+        """Search a dense run of absolute numbers in one 75-item RSS page.
+
+        The resolution term keeps alternate encodes from filling the page.
+        In the first window, "- 10" also matches 100–109. Include the next
+        delimiter there. The caller falls back to unrestricted queries when
+        the sampled releases don't follow this convention.
+        """
+        first = 1 in numbers and re.fullmatch(r"[\w ]+", title)
+        name = title if first else self._quoted_group([title])
+        suffix = " [" if first else ""
+        phrases = [f"- {number:02d}{suffix}" for number in numbers]
+        return f"{name} {self._quoted_group(phrases)} 1080p"
+
+    def build_adjacent_query(self, title: str, numbers: List[int]) -> str:
+        """Join a title to each number so sequels cannot fill the page."""
         phrases = [f"{title} - {number:02d}" for number in numbers]
+        marker = re.fullmatch(r"(.+) S(\d{1,2})", title, re.IGNORECASE)
+        if marker and 2 * (len(title) + 14) * len(numbers) < 900:
+            phrases.extend(
+                f"{marker[1]} S{int(marker[2]):02d}E{n:02d}" for n in numbers
+            )
         terms = "|".join(str(number) for number in numbers)
         return (
             self._quoted_group(phrases)
@@ -671,7 +690,7 @@ class NyaaClient:
 
     def _parse_rss_response(self, xml_text: str) -> List[SearchResult]:
         """Parse Nyaa RSS XML response into SearchResult objects."""
-        results = []
+        results: List[SearchResult] = []
 
         try:
             if not xml_text or not xml_text.strip():

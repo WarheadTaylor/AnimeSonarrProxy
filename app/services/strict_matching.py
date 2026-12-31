@@ -64,6 +64,14 @@ ROMAN_NUMERALS = {
 # Larger numbers, as in "Mob Psycho 100", are part of a name.
 MAX_SEQUEL_NUMBER = 13
 _SEQUEL = re.compile(r"(.*\S)\s+(\d{1,2}|[ivx]+)\s*", re.IGNORECASE)
+_LATER_SEASON = re.compile(
+    r"(.+?)[\s:-]+(?:the\s+)?(?:"
+    r"(?:second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|"
+    r"eleventh|twelfth|final)\s+season"
+    r"|season\s+(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve))"
+    r"(?:[\s:-]+(?:part|cour)\s+(?:\d+|[ivx]+))?",
+    re.IGNORECASE,
+)
 _SPECIAL_NUMBER = re.compile(r"\bS00E(\d{1,3})", re.IGNORECASE)
 
 
@@ -171,16 +179,32 @@ def names_later_sequel(parsed: ParsedRelease, titles: List[str], season: int) ->
         text,
         re.IGNORECASE,
     )
-    if not marker or has_exact_title(text[: marker.start()], titles):
+    if not marker:
         return False
-    for alias in _ALIAS_SEPARATOR.split(text[: marker.start()]):
+    return is_later_sequel(text[: marker.start()], titles, season)
+
+
+def is_later_sequel(name: str, titles: List[str], season: int) -> bool:
+    """Check a candidate name before accepting it as a series alias."""
+    if has_exact_title(name, titles):
+        return False
+    for alias in _ALIAS_SEPARATOR.split(name):
+        later = _LATER_SEASON.fullmatch(alias.strip())
+        if season == 1 and later and has_exact_title(later[1], titles):
+            return True
         match = _SEQUEL.fullmatch(alias.strip())
         if not match:
             continue
         token = match.group(2).casefold()
         number = int(token) if token.isdigit() else ROMAN_NUMERALS.get(token, 0)
-        if season < number <= MAX_SEQUEL_NUMBER and has_exact_title(
-            match.group(1), titles
+        # A group may insert a subtitle before the season, as in
+        # "Dungeon ...: Familia Myth V - 08". Keep confirmed numeric names.
+        base = match.group(1)
+        if re.search(r"\b(?:part|cour|arc)$", base, re.IGNORECASE):
+            continue
+        if season < number <= MAX_SEQUEL_NUMBER and (
+            has_exact_title(base, titles)
+            or has_exact_title(_SUBTITLE_SEPARATOR.split(base, maxsplit=1)[0], titles)
         ):
             return True
     return False
