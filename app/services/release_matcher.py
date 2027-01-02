@@ -28,7 +28,9 @@ from app.services.strict_matching import (
     names_exact_series,
     names_extra,
     names_fallback_series,
+    names_known_episode,
     names_later_sequel,
+    names_other_season,
     title_rejection,
     tv_rejections,
 )
@@ -463,6 +465,7 @@ class ReleaseMatcher:
             conflicts_with_first_season(parsed, context.first_season_years, titles)
             or names_extra(parsed, titles)
             or names_later_sequel(parsed, titles, context.season)
+            or names_other_season(parsed, context.other_season_titles, titles)
         ):
             return False
         if context.scene_number_override:
@@ -514,7 +517,9 @@ class ReleaseMatcher:
         ):
             # S01E07 is episode 7, even if episode 5 has absolute number 7.
             return seasonal_match
-        return absolute_match or seasonal_match
+        return seasonal_match or (
+            absolute_match and not names_known_episode(parsed, context)
+        )
 
     def _matches_live_action_episode(
         self, parsed: ParsedRelease, context: TvSearchContext

@@ -4,7 +4,7 @@ import asyncio
 import logging
 from collections import defaultdict
 from time import monotonic
-from typing import Any, DefaultDict, Dict, List, Optional, Tuple
+from typing import Any, DefaultDict, Dict, FrozenSet, List, Optional, Tuple
 
 import httpx
 
@@ -204,6 +204,24 @@ class SonarrClient:
             if item.get("seasonNumber") == season
             and (item.get("episodeNumber") or 0) > 0
         ]
+
+    async def get_episode_numbers(self, tvdb_id: int) -> FrozenSet[Tuple[int, int]]:
+        """Return the season and episode numbers of every regular episode.
+
+        Args:
+            tvdb_id: TVDB series ID
+
+        Returns:
+            Season and episode pairs, empty if Sonarr does not know the series
+        """
+        loaded = await self._load_series_and_episodes(tvdb_id)
+        if loaded is None:
+            return frozenset()
+        return frozenset(
+            (item["seasonNumber"], item["episodeNumber"])
+            for item in loaded[1]
+            if item.get("seasonNumber") and item.get("episodeNumber")
+        )
 
     async def get_episode_by_absolute_number(
         self, tvdb_id: int, absolute_ep: int

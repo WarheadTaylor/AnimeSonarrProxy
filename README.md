@@ -87,7 +87,11 @@ without confusing it with an absolute-only search. Distinct numbers such as
 
 For regular anime, the proxy can also try Sonarr's alternate titles. It checks
 the full alias and requires the requested season marker for a later season.
-Named seasons with restarted numbers still require an episode mapping.
+Named seasons with restarted numbers still require an episode mapping. Both
+Nyaa and Newznab searches use it, so `Show III - 04` can match `S03E04`.
+A release under the title of another season, such as `Show XX - 04` in a season
+1 search, is rejected. `S02E13` also does not match `S02E01` with absolute
+number 13 when Sonarr lists a separate `S02E13`.
 First-season Newznab searches reject numbered sequels such as
 `Show.II.E04` when Sonarr or the query confirms `Show` as the series title.
 These searches reuse a bounded set of provider results and apply the filter
@@ -281,7 +285,7 @@ one has its own setting and is `on` by default.
 | --- | --- |
 | `STRICT_TITLE_MATCHING` | The requested title must be a whole name in the release. `Air` no longer matches `Fairy Tail`. Text after the title is allowed, so `Dragon Ball` still matches `Dragon Ball Super`. Movies use this check only. |
 | `STRICT_EPISODE_MATCHING` | An absolute number up to 30 does not match a release that names a different season. Releases that name season 1 always pass. |
-| `STRICT_SPECIAL_MATCHING` | `OVA`, `OAD`, and `Special` must be whole words, and an explicit `S00E05` must match the requested number. A matching episode title always passes. |
+| `STRICT_SPECIAL_MATCHING` | `OVA`, `OAD`, and `Special` must be whole words, and an explicit `S00E05` must match the requested number. Packs such as `Title II + OVA` are rejected. `Title II OVA` is rejected only if the special is known as `Title OVA`. Except for packs, a matching episode title always passes. |
 
 | Value | Effect |
 | --- | --- |

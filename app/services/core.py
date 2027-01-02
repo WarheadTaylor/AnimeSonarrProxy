@@ -2,7 +2,6 @@
 
 import logging
 import re
-from dataclasses import replace
 from typing import Optional, Union
 
 from app.config import settings
@@ -68,16 +67,9 @@ class CoreSearchService:
             return [], {}
 
         anime_episode = not context.is_special and not context.is_live_action
-        if (
-            anime_episode
-            and not context.absolute_is_series_wide
-            and season > 1
-            and context.absolute_episode
-            and context.absolute_episode <= episode
-        ):
-            # TheXEM can restart at 1. Only search this number under a mapped
-            # entry name below, never as an absolute under the whole series.
-            context = replace(context, absolute_episode=None)
+        # TheXEM can restart at 1. Only search this number under a mapped entry
+        # name below, never as an absolute under the whole series.
+        context = context.without_restarted_absolute()
 
         absolute = context.absolute_episode
         results = []
