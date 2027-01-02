@@ -248,7 +248,9 @@ class NewznabCoreService:
             primary_matches = self._match_tv_results(primary_results, context)
             # A match on a local title alone must not skip the title searches,
             # because they can find more releases of the confirmed title.
-            confirmed = replace(context, search_titles=context.confirmed_titles)
+            confirmed = replace(
+                context, search_titles=context.confirmed_titles, entry_titles=[]
+            )
             if self._match_tv_results(primary_results, confirmed):
                 return primary_matches
 
@@ -274,11 +276,25 @@ class NewznabCoreService:
     def _match_tv_results(
         self, results: list[SearchResult], context: TvSearchContext
     ) -> list[SearchResult]:
-        """Normalize results that confidently match a TV search context."""
+        """Normalize results that confidently match a TV search context.
+
+        A season or cour with its own name can restart its episode numbers. Such a
+        number is never matched under the series title.
+        """
+        context = context.without_restarted_absolute()
+        by_entry = not context.is_special and not context.is_live_action
         return [
             normalized
             for result in results
-            if (normalized := release_matcher.match_tv(result, context)) is not None
+            if (
+                normalized := release_matcher.match_tv(result, context)
+                or (
+                    release_matcher.match_tv_entry(result, context)
+                    if by_entry
+                    else None
+                )
+            )
+            is not None
         ]
 
     def _split_trailing_episode(
@@ -342,11 +358,17 @@ class NewznabCoreService:
 
     def _tv_queries(self, context: TvSearchContext) -> list[str]:
         queries: list[str] = []
-        for title in context.search_titles:
+        for index, title in enumerate(context.search_titles):
             if context.absolute_episode:
                 queries.append(f"{title} {context.absolute_episode}")
                 queries.append(f"{title} {context.absolute_episode:02d}")
             queries.append(f"{title} S{context.season:02d}E{context.episode:02d}")
+            if index == 0 and context.entry_episode and not context.is_special:
+                # Keep these inside the query limit, before less specific titles.
+                queries.extend(
+                    f"{entry_title} {context.entry_episode:02d}"
+                    for entry_title in context.entry_titles
+                )
             if context.is_special:
                 for keyword in self._special_keywords(context.episode_title):
                     queries.append(f"{title} {keyword}")
@@ -378,7 +400,14 @@ class NewznabCoreService:
             parsed = release_parser.parse(result.original_title or result.title)
             if parsed.is_batch or (season > 0 and parsed.is_fractional_episode):
                 continue
-            if season > 0 and titles and names_extra(parsed, titles):
+            if (
+                season > 0
+                and titles
+                and (
+                    names_extra(parsed, titles)
+                    or names_later_sequel(parsed, titles, season)
+                )
+            ):
                 continue
             if not parsed.season_numbers:
                 filtered.append(result)

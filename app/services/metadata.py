@@ -2,8 +2,8 @@
 
 import logging
 import re
-from dataclasses import dataclass, field
-from typing import List, Optional
+from dataclasses import dataclass, field, replace
+from typing import FrozenSet, List, Optional, Tuple
 
 from app.config import settings
 from app.models import EpisodeInfo, SeriesMetadata
@@ -53,6 +53,27 @@ class TvSearchContext:
     # Only use these Sonarr aliases after checking the full release name.
     alternate_titles: List[str] = field(default_factory=list)
     wanted: bool = False
+    # Every regular season and episode number that Sonarr has for the series.
+    known_episodes: FrozenSet[Tuple[int, int]] = frozenset()
+    # Titles of other later seasons, such as "Kakegurui XX" in a season 1 search.
+    other_season_titles: List[str] = field(default_factory=list)
+
+    def without_restarted_absolute(self) -> "TvSearchContext":
+        """Drop an absolute number that TheXEM restarted in a later season.
+
+        Under the series title, that number is a first-season episode. It is only
+        safe under a mapped entry name.
+        """
+        if (
+            self.is_special
+            or self.is_live_action
+            or self.absolute_is_series_wide
+            or self.season <= 1
+            or not self.absolute_episode
+            or self.absolute_episode > self.episode
+        ):
+            return self
+        return replace(self, absolute_episode=None)
 
     @property
     def confirmed_titles(self) -> list[str]:
@@ -101,6 +122,7 @@ class MetadataResolver:
         """Resolve a TVDB season/episode request."""
         episode_info = None
         series_metadata = None
+        known_episodes: FrozenSet[Tuple[int, int]] = frozenset()
         if sonarr_client.is_configured():
             episode_info = await sonarr_client.get_episode_by_season_episode(
                 tvdb_id, season, episode
@@ -109,9 +131,17 @@ class MetadataResolver:
                 series_metadata = await sonarr_client.get_series_metadata_by_tvdb_id(
                     tvdb_id
                 )
+            elif episode_info:
+                known_episodes = await sonarr_client.get_episode_numbers(tvdb_id)
 
         return await self._tv_context(
-            tvdb_id, season, episode, episode_info, series_metadata, is_live_action
+            tvdb_id,
+            season,
+            episode,
+            episode_info,
+            series_metadata,
+            is_live_action,
+            known_episodes=known_episodes,
         )
 
     async def resolve_season(self, tvdb_id: int, season: int) -> List[TvSearchContext]:
@@ -119,6 +149,7 @@ class MetadataResolver:
         if season <= 0 or not sonarr_client.is_configured():
             return []
         episodes = await sonarr_client.get_season_episodes(tvdb_id, season)
+        known_episodes = await sonarr_client.get_episode_numbers(tvdb_id)
         contexts = []
         for info in episodes:
             context = await self._tv_context(
@@ -129,6 +160,7 @@ class MetadataResolver:
                 None,
                 False,
                 lookup_xem=False,
+                known_episodes=known_episodes,
             )
             if context is not None:
                 contexts.append(context)
@@ -144,6 +176,7 @@ class MetadataResolver:
         is_live_action: bool,
         *,
         lookup_xem: bool = True,
+        known_episodes: FrozenSet[Tuple[int, int]] = frozenset(),
     ) -> Optional[TvSearchContext]:
         """Resolve one episode, avoiding remote lookups during a season search."""
         titles: list[str] = []
@@ -295,6 +328,8 @@ class MetadataResolver:
                 else []
             ),
             wanted=bool(episode_info and episode_info.wanted),
+            known_episodes=known_episodes,
+            other_season_titles=local_match.other_season_titles if local_match else [],
         )
 
     def _anime_aliases(self, info: EpisodeInfo, years: List[int]) -> List[str]:

@@ -5,7 +5,7 @@ import os
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple
 
 import httpx
 import pytest
@@ -210,6 +210,10 @@ class FakeSonarr:
             episode_number=episode,
             absolute_episode_number=self.absolute,
         )
+
+    async def get_episode_numbers(self, tvdb_id: int) -> FrozenSet[Tuple[int, int]]:
+        """Return no episode list."""
+        return frozenset()
 
 
 class FakeXem:

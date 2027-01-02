@@ -171,6 +171,8 @@ class SeriesMatch:
     season_aliases: List[str] = field(default_factory=list)
     # Episode number inside the entry named by entry_titles.
     entry_episode: Optional[int] = None
+    # Titles that only name seasons after the first, except the requested one.
+    other_season_titles: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -270,6 +272,20 @@ class AnimeDatabase:
         match = SeriesMatch(series_title=source.display_title, year=source.year)
         if series:
             match.series_titles = series.names
+        # The first season's titles also name the whole series.
+        shared = {
+            _title_key(title)
+            for other in regular
+            if other.season in (None, 1, season)
+            for title in other.names
+        }
+        match.other_season_titles = [
+            title
+            for other in regular
+            if other.season not in (None, 1, season)
+            for title in other.names
+            if _title_key(title) not in shared
+        ]
         if entry and entry is not series:
             # Sequels such as "Nisekoi:" can differ only in punctuation. Those
             # titles cannot tell the season apart from the series.
